@@ -126,10 +126,11 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, req *saml.
 	}
 
 	now := s.now()
+	nameIDFormat := nameIDFormatForEmail(user.Email)
 	session := &saml.Session{
 		ID:           base64.StdEncoding.EncodeToString(randomBytes(32)),
 		NameID:       user.Email,
-		NameIDFormat: nameIDFormatForEmail(user.Email),
+		NameIDFormat: nameIDFormat,
 		CreateTime:   now,
 		ExpireTime:   now.Add(sessionMaxAge),
 		Index:        hex.EncodeToString(randomBytes(32)),
@@ -141,6 +142,15 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request, req *saml.
 		UserSurname:           user.Surname,
 		UserGivenName:         user.GivenName,
 		UserScopedAffiliation: user.ScopedAffiliation,
+	}
+	// Record the scoping domain of the NameID the request is issued for, so
+	// that a later logout matches the whole identity, in the clear or
+	// encrypted, and a session qualified for another service provider is not
+	// ended. A session with no NameID, or a format that does not define
+	// qualifiers, leaves both empty, keeping the original value-only
+	// matching.
+	if session.NameID != "" {
+		session.NameQualifier, session.SPNameQualifier = req.NameIDQualifiers(sessionNameIDFormat(nameIDFormat))
 	}
 	if err := s.Store.Put(fmt.Sprintf("/sessions/%s", session.ID), &session); err != nil {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
@@ -393,4 +403,14 @@ func nameIDFormatForEmail(email string) string {
 		return ""
 	}
 	return string(saml.EmailAddressNameIDFormat)
+}
+
+// sessionNameIDFormat returns the NameID format the assertion for a session
+// with the given Session.NameIDFormat carries: the recorded one, or the
+// transient format saml.DefaultAssertionMaker assumes when it is empty.
+func sessionNameIDFormat(sessionFormat string) string {
+	if sessionFormat == "" {
+		return string(saml.TransientNameIDFormat)
+	}
+	return sessionFormat
 }

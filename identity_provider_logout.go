@@ -414,18 +414,32 @@ func logoutResponseLocation(endpoint Endpoint) string {
 // carries any SessionIndex, its Index must be equal to one of them
 // (saml-core-2.0-os §3.7.1). Call it only after Validate has succeeded.
 //
-// The NameID's Format, NameQualifier and SPNameQualifier are not compared:
-// Session does not record the qualifiers, and service providers, including
-// those built with this package (ServiceProvider.MakeLogoutRequest), often
-// send their configured NameID format rather than the one they were
-// issued. ServeSLO instead refuses a request from a service provider that
-// is not a participant of the sessions it names, when the SessionProvider
-// tracks participants.
+// A session that records the NameID's NameQualifier and SPNameQualifier
+// (Session.NameQualifier and Session.SPNameQualifier) is scoped: the
+// request's NameID must carry both, unchanged, to match, so sessions whose
+// NameID value is the same but whose scoping domains differ stay separate,
+// and a normal logout ends only the session in its own scope. The NameID's
+// Format is not compared: service providers, including those built with
+// this package (ServiceProvider.MakeLogoutRequest), often send their
+// configured NameID format rather than the one they were issued.
+//
+// A session that records no qualifiers, as one stored by an older version
+// does, keeps the original matching semantics: the NameID value alone is
+// compared, and whatever qualifiers the request carries are ignored. The
+// comparison is then the same whether the request named the principal with
+// a NameID or an EncryptedID: Validate decrypts an EncryptedID to the
+// NameID it holds, qualifiers and all, and sets Request.NameID to it.
+// ServeSLO also refuses a request from a service provider that is not a
+// participant of the sessions it names, when the SessionProvider tracks
+// participants.
 func (req *IdpLogoutRequest) MatchesSession(session *Session) bool {
 	if session == nil || req.Request.NameID == nil || req.Request.NameID.Value == "" {
 		return false
 	}
 	if session.NameID != req.Request.NameID.Value {
+		return false
+	}
+	if !sessionNameIDQualifiersMatch(session, req.Request.NameID) {
 		return false
 	}
 	sessionIndexes := req.Request.AllSessionIndexes()
@@ -438,6 +452,21 @@ func (req *IdpLogoutRequest) MatchesSession(session *Session) bool {
 		}
 	}
 	return false
+}
+
+// sessionNameIDQualifiersMatch reports whether the qualifiers the session
+// records are satisfied by the request's NameID. A session that records no
+// qualifiers matches any NameID, the original semantics, in which the
+// qualifiers were not compared. A session that records either qualifier is
+// scoped and requires a NameID with exactly the same qualifiers, so that a
+// principal's sessions in different scoping domains stay separate
+// (saml-core §2.2.3).
+func sessionNameIDQualifiersMatch(session *Session, nameID *NameID) bool {
+	if session.NameQualifier == "" && session.SPNameQualifier == "" {
+		return true
+	}
+	return session.NameQualifier == nameID.NameQualifier &&
+		session.SPNameQualifier == nameID.SPNameQualifier
 }
 
 // MakeLogoutResponse returns an unsigned LogoutResponse to the request with

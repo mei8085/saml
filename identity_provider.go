@@ -45,6 +45,26 @@ type Session struct {
 	NameIDFormat string
 	SubjectID    string
 
+	// NameQualifier and SPNameQualifier are the qualifiers of the NameID
+	// issued for the session (saml-core §2.2.3): the security domain, or
+	// administrative domain, of the identifier (the IdP's entity ID), and
+	// the service provider, or affiliation, whose name it is. A
+	// SessionProvider that records them makes sessions scoped: two sessions
+	// whose NameID value is the same but whose qualifiers differ are
+	// different principals and keep separate sessions, and
+	// IdpLogoutRequest.MatchesSession only matches a logout request whose
+	// NameID carries the same qualifiers. They are the same whether the
+	// service provider receives the NameID in the clear or as an
+	// EncryptedID, since an EncryptedID decrypts to the NameID it holds.
+	//
+	// When both are empty, as for sessions stored by an older version, or
+	// for a NameID format that does not define qualifiers (see
+	// nameIDFormatDefinesQualifiers), MatchesSession keeps the original
+	// semantics and matches on the NameID value alone, ignoring whatever
+	// qualifiers the request's NameID carries.
+	NameQualifier   string `json:",omitempty"`
+	SPNameQualifier string `json:",omitempty"`
+
 	Groups                 []string
 	UserName               string
 	UserEmail              string

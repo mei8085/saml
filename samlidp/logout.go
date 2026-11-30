@@ -28,6 +28,12 @@ var _ saml.SessionInvalidator = (*Server)(nil)
 //     IdP only discloses in the assertions it issues, so a service provider
 //     can only end sessions it took part in this way.
 //
+// A session that records NameID qualifiers is scoped, so it is matched only
+// by a request whose decrypted NameID carries the same NameQualifier and
+// SPNameQualifier; a session in another scoping domain, or one stored
+// without qualifiers by an older version that matches on the NameID value
+// alone, is handled by saml.IdpLogoutRequest.MatchesSession.
+//
 // Without a SessionIndex, only the browser's own session is ended.
 //
 // A LogoutRequest received with the SOAP binding (if Options.SOAPLogout is

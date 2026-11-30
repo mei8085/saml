@@ -556,6 +556,98 @@ func TestIdpLogoutRequestMatchesSession(t *testing.T) {
 	assert.Check(t, !req.MatchesSession(&Session{NameID: "", Index: "idx"}))
 }
 
+const (
+	scopeTestNameQualifier   = "https://idp.example.com/metadata"
+	scopeTestSPNameQualifier = "https://sp.example.com/metadata"
+)
+
+// A session that records NameID qualifiers is scoped: a logout request
+// matches only when its decrypted NameID carries the same qualifiers, so
+// sessions of the same NameID value in different scoping domains stay
+// separate.
+func TestIdpLogoutRequestMatchesSessionScoped(t *testing.T) {
+	scoped := func(spNameQualifier string) *Session {
+		return &Session{
+			NameID:          "alice",
+			Index:           "idx",
+			NameQualifier:   scopeTestNameQualifier,
+			SPNameQualifier: spNameQualifier,
+		}
+	}
+	matchingNameID := &NameID{
+		Value:           "alice",
+		NameQualifier:   scopeTestNameQualifier,
+		SPNameQualifier: scopeTestSPNameQualifier,
+	}
+
+	req := &IdpLogoutRequest{Request: LogoutRequest{NameID: matchingNameID}}
+	assert.Check(t, req.MatchesSession(scoped(scopeTestSPNameQualifier)))
+
+	// The same value in another SP scope, or with another issuer, is a
+	// different principal and keeps its own session.
+	assert.Check(t, !req.MatchesSession(scoped("https://other-sp.example.com/metadata")))
+	otherIssuer := scoped(scopeTestSPNameQualifier)
+	otherIssuer.NameQualifier = "https://other-idp.example.com/metadata"
+	assert.Check(t, !req.MatchesSession(otherIssuer))
+
+	// A request that drops a qualifier does not match a scoped session.
+	req.Request.NameID = &NameID{
+		Value:         "alice",
+		NameQualifier: scopeTestNameQualifier,
+	}
+	assert.Check(t, !req.MatchesSession(scoped(scopeTestSPNameQualifier)))
+
+	// A different value never matches, even with the same qualifiers.
+	req.Request.NameID = &NameID{
+		Value:           "bob",
+		NameQualifier:   scopeTestNameQualifier,
+		SPNameQualifier: scopeTestSPNameQualifier,
+	}
+	assert.Check(t, !req.MatchesSession(scoped(scopeTestSPNameQualifier)))
+}
+
+// A session that records no qualifiers, as one stored by an older version
+// does, keeps the original semantics: the NameID value alone is compared,
+// whatever qualifiers the request carries, and whatever format it uses.
+func TestIdpLogoutRequestMatchesSessionUnscopedKeepsValueMatching(t *testing.T) {
+	session := &Session{NameID: "alice", Index: "idx"}
+	for _, nameID := range []*NameID{
+		{Value: "alice"},
+		{Value: "alice", NameQualifier: scopeTestNameQualifier},
+		{Value: "alice", NameQualifier: scopeTestNameQualifier, SPNameQualifier: scopeTestSPNameQualifier},
+		{Value: "alice", Format: string(PersistentNameIDFormat), NameQualifier: scopeTestNameQualifier, SPNameQualifier: scopeTestSPNameQualifier},
+	} {
+		req := &IdpLogoutRequest{Request: LogoutRequest{NameID: nameID}}
+		assert.Check(t, req.MatchesSession(session), nameID)
+	}
+}
+
+// The SessionIndex of a scoped session is still honoured: a request that
+// names another index matches no session, and one with no index matches.
+func TestIdpLogoutRequestMatchesSessionScopedSessionIndex(t *testing.T) {
+	session := &Session{
+		NameID:          "alice",
+		Index:           "idx",
+		NameQualifier:   scopeTestNameQualifier,
+		SPNameQualifier: scopeTestSPNameQualifier,
+	}
+	nameID := &NameID{
+		Value:           "alice",
+		NameQualifier:   scopeTestNameQualifier,
+		SPNameQualifier: scopeTestSPNameQualifier,
+	}
+
+	req := &IdpLogoutRequest{Request: LogoutRequest{
+		NameID:       nameID,
+		SessionIndex: &SessionIndex{Value: "idx"},
+	}}
+	assert.Check(t, req.MatchesSession(session))
+	req.Request.SessionIndex = &SessionIndex{Value: "other"}
+	assert.Check(t, !req.MatchesSession(session))
+	req.Request.SessionIndex = nil
+	assert.Check(t, req.MatchesSession(session))
+}
+
 func TestIdpLogoutRequestMisuse(t *testing.T) {
 	test := newSLOTest(t)
 	req, err := NewIdpLogoutRequest(&test.IDP, test.redirectRequest(t, test.logoutRequest()))
