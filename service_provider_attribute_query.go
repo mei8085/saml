@@ -26,17 +26,127 @@ var MaxAttributeQueryResponseSize int64 = 10 << 20
 // SAML SOAP binding, so there is nowhere to send an attribute query.
 var ErrNoAttributeService = errors.New("the IdP metadata has no AttributeAuthorityDescriptor with a SOAP AttributeService")
 
+// ErrAttributeNotAttributable is returned, wrapped in an
+// *InvalidResponseError, when an otherwise valid attribute query response
+// carries an attribute that cannot be attributed to the accepted subject
+// and service provider relationship: a saml:Attribute without a Name, which
+// therefore has no semantic space it can be looked up in. The whole response
+// is refused rather than the unattributable content dropped silently.
+var ErrAttributeNotAttributable = errors.New("saml: an attribute of the response cannot be attributed to the queried subject")
+
 // soapActionSAML is the SOAPAction a SAML requester may send with the SOAP
 // binding (saml-bindings §3.2.2.1).
 const soapActionSAML = "http://www.oasis-open.org/committees/security"
 
+// AttributeName identifies an attribute within one of the SAML attribute
+// name semantic spaces (saml-core §8.2): a Name together with its
+// NameFormat. The same Name under two NameFormats names two different
+// attributes, which must never be merged. It is comparable, so it can be a
+// map key; an Attribute cannot be because it carries values.
+type AttributeName struct {
+	// Name is the formal Name of the attribute. FriendlyName is never
+	// part of the identity (saml-core §2.7.3.1).
+	Name string
+
+	// NameFormat is the NameFormat of the attribute, "" for the
+	// unspecified format, whose interpretation the parties agree out of
+	// band (saml-core §8.2.1).
+	NameFormat string
+}
+
+// AttributeReturnStatus says what became of one attribute named in an
+// attribute query. It is meaningful only for a response that passed
+// validation: a failed query returns an error rather than a result, so a
+// missing attribute here is the authority's answer that it releases nothing
+// for it, not a transport or validation failure.
+type AttributeReturnStatus int
+
+const (
+	// AttributeReturned means the authority included at least one
+	// AttributeStatement carrying the requested attribute; see
+	// AttributeQueryResult.AttributedAttributes.
+	AttributeReturned AttributeReturnStatus = iota
+
+	// AttributeNotReturned means the authority accepted the query but did
+	// not name the attribute in any assertion, typically because it
+	// releases no value for it to this service provider. An attribute that
+	// is named with no AttributeValue elements is still AttributeReturned:
+	// the authority returned it as an empty attribute (saml-core
+	// §2.7.3.1), which is not the same as not returning it.
+	AttributeNotReturned
+)
+
+// AttributedAttribute is one attribute an attribute authority returned,
+// together with the attribution that ties it to this query.
+//
+// Every AttributedAttribute is taken from an assertion that passed the
+// validation ParseXMLAttributeQueryResponse documents: signed by the
+// attribute authority, about the queried subject, and restricted to this
+// service provider. Nothing else can appear here, and the result never
+// authenticates the subject or starts a session.
+type AttributedAttribute struct {
+	// Attribute is the attribute as the authority carried it, in document
+	// order. Its Name and NameFormat name it within its semantic space;
+	// the same Name under two NameFormats is two different attributes.
+	Attribute
+
+	// AssertionID is the ID of the validated assertion whose
+	// AttributeStatement carries the attribute, so that attributes given
+	// across several assertions keep the correspondence the authority
+	// stated.
+	AssertionID string
+
+	// StatementIndex is the index, within that assertion, of the
+	// AttributeStatement carrying the attribute.
+	StatementIndex int
+
+	// Index is the index of the attribute within that AttributeStatement.
+	Index int
+}
+
+// Attribution ties an attribute query result back to the identity named in
+// the query and the authorization scope under which the authority answered.
+//
+// All of it is read from the validated SOAP response, or from the query it
+// answers; nothing read from an unverified part of the response contributes.
+// It describes the subject the authority answered about. It is not evidence
+// that the subject is present or authenticated, and must never be used to
+// start a session.
+type Attribution struct {
+	// QueryID is the ID of the AttributeQuery this result answers; the
+	// Response InResponseTo and every SubjectConfirmationData
+	// InResponseTo were checked against it.
+	QueryID string
+
+	// Subject is the NameID of the subject the accepted assertions are
+	// about. It is the NameID of the query, which each assertion's Subject
+	// NameID was checked to be identical to (saml-core §3.3.4).
+	Subject NameID
+
+	// AuthorityEntityID is the entity ID of the attribute authority that
+	// answered: the Issuer of the response and of every assertion, which
+	// must be the IdP entity ID.
+	AuthorityEntityID string
+
+	// ServiceProviderEntityID is the entity ID of this service provider,
+	// the requester. Every assertion's AudienceRestriction names it, and a
+	// Response Destination, if present, equals it.
+	ServiceProviderEntityID string
+}
+
 // AttributeQueryResult holds what an attribute authority returned for an
-// attribute query, after it has been validated.
+// attribute query, after it has been validated, together with the
+// attribution tying it to the queried subject and this service provider.
 //
 // It describes the subject named in the query. It is not evidence that the
 // subject is present or authenticated, and must never be used to start a
 // session.
 type AttributeQueryResult struct {
+	// Attribution identifies the query this result answers, the subject
+	// the accepted assertions are about, the attribute authority that
+	// answered, and this service provider for which they were issued.
+	Attribution Attribution
+
 	// Assertions are the validated assertions of the response, decrypted
 	// where they were encrypted.
 	Assertions []Assertion
@@ -44,6 +154,55 @@ type AttributeQueryResult struct {
 	// Attributes are the attributes of every AttributeStatement of every
 	// assertion, in document order.
 	Attributes []Attribute
+
+	// AttributedAttributes is Attributes with its attribution: each entry
+	// holds the same Attribute and says which validated assertion and
+	// AttributeStatement carries it. A response whose attributes cannot be
+	// attributed this way is rejected, so every entry of Attributes has an
+	// entry here and vice versa, in the same order.
+	AttributedAttributes []AttributedAttribute
+
+	// Requested reports, for each attribute named in the query (keyed by
+	// its Name and NameFormat, which together identify an attribute within
+	// a semantic space), whether the authority returned it. It is nil for
+	// a query that named no attributes, in which case the authority was
+	// free to return any attribute and absence means nothing.
+	//
+	// A success status with AttributeNotReturned is a legitimate empty
+	// answer, not an error: the transport, signature and status were all
+	// good, and the authority simply released nothing for that attribute.
+	// A failed query is returned as an error and never reaches this map.
+	Requested map[AttributeName]AttributeReturnStatus
+}
+
+// AttributedAttributeFor returns the first attributed attribute named by
+// name and nameFormat, or nil if the authority returned none. Two
+// attributes that share a Name but differ in NameFormat are in different
+// semantic spaces and never match each other; pass the NameFormat exactly
+// as the query carried it ("" for the unspecified format).
+func (r *AttributeQueryResult) AttributedAttributeFor(name, nameFormat string) *AttributedAttribute {
+	if r == nil {
+		return nil
+	}
+	for i := range r.AttributedAttributes {
+		attributed := &r.AttributedAttributes[i]
+		if attributed.Name == name && attributed.NameFormat == nameFormat {
+			return attributed
+		}
+	}
+	return nil
+}
+
+// RequestedStatus reports what the authority returned for the attribute
+// named by name and nameFormat in the query, and whether the query named
+// it. ok is false when the query named no such attribute, in which case the
+// status is not meaningful.
+func (r *AttributeQueryResult) RequestedStatus(name, nameFormat string) (status AttributeReturnStatus, ok bool) {
+	if r == nil {
+		return 0, false
+	}
+	status, ok = r.Requested[AttributeName{Name: name, NameFormat: nameFormat}]
+	return status, ok
 }
 
 // GetAttributeServiceLocation returns the URL of the IdP's AttributeService
@@ -255,6 +414,16 @@ func (sp *ServiceProvider) postSOAP(ctx context.Context, location string, envelo
 // If ReplayCache is set, each assertion's ID is recorded in it, and an
 // assertion it has seen before is rejected.
 //
+// On success the result carries attribution to the query and the accepted
+// subject and service provider relationship: AttributedAttributes ties each
+// attribute to the validated assertion and statement that carries it, and
+// Requested distinguishes the attributes the query named that the authority
+// did not return from a genuine failure. Only content taken from validated
+// assertions contributes; an attribute without a Name, which cannot be
+// attributed to any semantic space, makes the whole response fail with an
+// error matching ErrAttributeNotAttributable. The result describes the
+// subject but never authenticates it, and starts no session.
+//
 // If the function fails it returns an *InvalidResponseError whose
 // PrivateErr says what was wrong.
 func (sp *ServiceProvider) ParseXMLAttributeQueryResponse(soapResponseXML []byte, query *AttributeQuery) (*AttributeQueryResult, error) {
@@ -315,13 +484,70 @@ func (sp *ServiceProvider) parseAttributeQueryResponse(soapResponseXML []byte, q
 		}
 	}
 
-	result := &AttributeQueryResult{Assertions: assertions}
-	for _, assertion := range assertions {
-		for _, attributeStatement := range assertion.AttributeStatements {
-			result.Attributes = append(result.Attributes, attributeStatement.Attributes...)
-		}
+	result := &AttributeQueryResult{
+		Attribution: Attribution{
+			QueryID:                 query.ID,
+			Subject:                 *query.Subject.NameID,
+			AuthorityEntityID:       sp.IDPMetadata.EntityID,
+			ServiceProviderEntityID: sp.entityID(),
+		},
+		Assertions: assertions,
+	}
+	if err := sp.attributeQueryAttribution(result, query, assertions); err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+// attributeQueryAttribution fills the attributed attributes and the
+// per-requested-attribute status of result from assertions, all of which
+// have already been validated as answers to query and so are attributable to
+// the accepted subject and service provider relationship.
+func (sp *ServiceProvider) attributeQueryAttribution(result *AttributeQueryResult, query *AttributeQuery, assertions []Assertion) error {
+	for i := range assertions {
+		assertion := &assertions[i]
+		// Defence in depth: validation already guarantees the subject, but
+		// attribution is the point of this result, so never attach an
+		// attribute to a subject the assertion does not name.
+		if assertion.Subject == nil || assertion.Subject.NameID == nil ||
+			!sp.nameIDsIdentical(query.Subject.NameID, assertion.Subject.NameID) {
+			return classify(fmt.Errorf("assertion %q cannot be attributed to the queried subject", assertion.ID), ErrAttributeNotAttributable)
+		}
+		for statementIndex, attributeStatement := range assertion.AttributeStatements {
+			for attributeIndex, attribute := range attributeStatement.Attributes {
+				if attribute.Name == "" {
+					// A saml:Attribute without a Name belongs to no
+					// semantic space; it cannot be looked up or tied to a
+					// requested attribute, so accepting it would hand out
+					// content with no attribution. Refuse the response.
+					return classify(fmt.Errorf("assertion %q carries an attribute without a Name", assertion.ID), ErrAttributeNotAttributable)
+				}
+				result.Attributes = append(result.Attributes, attribute)
+				result.AttributedAttributes = append(result.AttributedAttributes, AttributedAttribute{
+					Attribute:      attribute,
+					AssertionID:    assertion.ID,
+					StatementIndex: statementIndex,
+					Index:          attributeIndex,
+				})
+			}
+		}
+	}
+
+	if len(query.Attributes) > 0 {
+		result.Requested = make(map[AttributeName]AttributeReturnStatus, len(query.Attributes))
+		for _, requested := range query.Attributes {
+			result.Requested[AttributeName{Name: requested.Name, NameFormat: requested.NameFormat}] = AttributeNotReturned
+		}
+		// Mark only what the authority actually carried, matching Name and
+		// NameFormat together so different semantic spaces never collide.
+		for _, attributed := range result.AttributedAttributes {
+			key := AttributeName{Name: attributed.Name, NameFormat: attributed.NameFormat}
+			if _, requested := result.Requested[key]; requested {
+				result.Requested[key] = AttributeReturned
+			}
+		}
+	}
+	return nil
 }
 
 // soapResponseElement parses soapResponseXML as a SOAP 1.1 envelope and
