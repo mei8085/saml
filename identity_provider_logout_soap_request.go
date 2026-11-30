@@ -85,8 +85,14 @@ func (idp *IdentityProvider) serveSOAPLogoutRequest(w http.ResponseWriter, r *ht
 		idp.writeSOAPLogoutResponse(w, req, req.MakeLogoutResponse(statusCode))
 		return
 	}
-	failed := idp.logoutParticipantsSOAP(r, participants)
-	partial := failed > 0 || idp.participantsUnknown(tracked, participantsErr)
+	results := idp.logoutParticipantsSOAP(r, participants)
+	idp.recordLogoutResults(r, results)
+	partial := idp.participantsUnknown(tracked, participantsErr)
+	for _, result := range results {
+		if result.Status != ParticipantLogoutCompleted && result.Status != ParticipantLogoutPartial {
+			partial = true
+		}
+	}
 	idp.writeSOAPLogoutResponse(w, req, makeLogoutResponseWithStatus(req, partial))
 }
 
@@ -114,10 +120,12 @@ const backChannelLogoutConcurrency = 8
 
 // logoutParticipantsSOAP logs each of participants out over the SOAP binding
 // (see logoutParticipantSOAP), several at a time and within
-// BackChannelLogoutTimeout, and returns how many of them could not be
-// logged out. Without a browser, a participant whose metadata lists no SOAP
-// SingleLogoutService cannot be reached, and is one of them.
-func (idp *IdentityProvider) logoutParticipantsSOAP(r *http.Request, participants []SessionParticipant) int {
+// BackChannelLogoutTimeout, and returns one result per participant. Without
+// a browser, a participant whose metadata lists no SOAP
+// SingleLogoutService cannot be reached, and is
+// ParticipantLogoutUnconfirmed; one that answers, but not with Success, is
+// ParticipantLogoutFailed.
+func (idp *IdentityProvider) logoutParticipantsSOAP(r *http.Request, participants []SessionParticipant) []ParticipantLogoutResult {
 	logFailure := func(participant SessionParticipant, err error) {
 		if errors.Is(err, ErrNoSOAPLogoutEndpoint) {
 			idp.Logger.Printf("cannot propagate a back-channel logout to %s: it has no SOAP SingleLogoutService", participant.ServiceProviderID)
@@ -129,8 +137,12 @@ func (idp *IdentityProvider) logoutParticipantsSOAP(r *http.Request, participant
 	// The LogoutRequests are made one at a time, as making them reads
 	// the IdentityProvider's Rand; only sending them and waiting for the answers is done
 	// concurrently.
-	failed := 0
-	var logouts []*soapLogout
+	results := make([]ParticipantLogoutResult, 0, len(participants))
+	type prepared struct {
+		participant SessionParticipant
+		logout      *soapLogout
+	}
+	var preparedLogouts []prepared
 	for _, participant := range participants {
 		metadata, err := idp.participantMetadata(r, participant)
 		var logout *soapLogout
@@ -139,34 +151,54 @@ func (idp *IdentityProvider) logoutParticipantsSOAP(r *http.Request, participant
 		}
 		if err != nil {
 			logFailure(participant, err)
-			failed++
+			// No LogoutRequest could be sent: the participant gave no
+			// evidence of ending its session.
+			results = append(results, ParticipantLogoutResult{Participant: participant, Status: ParticipantLogoutUnconfirmed})
 			continue
 		}
-		logouts = append(logouts, logout)
+		preparedLogouts = append(preparedLogouts, prepared{participant, logout})
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), BackChannelLogoutTimeout)
 	defer cancel()
-	errs := make([]error, len(logouts))
+	type outcome struct {
+		participant SessionParticipant
+		resp        *LogoutResponse
+		err         error
+	}
+	outcomes := make([]outcome, len(preparedLogouts))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, backChannelLogoutConcurrency)
-	for i, logout := range logouts {
+	for i, pl := range preparedLogouts {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			errs[i] = logout.send(ctx)
+			resp, err := pl.logout.exchange(ctx)
+			outcomes[i] = outcome{pl.participant, resp, err}
 		}()
 	}
 	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			logFailure(logouts[i].participant, err)
-			failed++
+	for _, oc := range outcomes {
+		if oc.err == nil {
+			results = append(results, ParticipantLogoutResult{
+				Participant: oc.participant,
+				Status:      soapLogoutResultStatus(oc.resp),
+				Binding:     SOAPBinding,
+			})
+			continue
 		}
+		logFailure(oc.participant, oc.err)
+		status := ParticipantLogoutUnconfirmed
+		if oc.resp != nil {
+			// The answer was authenticated but did not report Success: a
+			// protocol failure, distinct from no answer at all.
+			status = ParticipantLogoutFailed
+		}
+		results = append(results, ParticipantLogoutResult{Participant: oc.participant, Status: status, Binding: SOAPBinding})
 	}
-	return failed
+	return results
 }
 
 // writeSOAPLogoutResponse signs resp and writes it as the SOAP answer to

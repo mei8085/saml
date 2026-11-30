@@ -146,6 +146,9 @@ func TestLogoutStateCookieSealedNameIDCapacity(t *testing.T) {
 	for _, p := range decoded.Pending {
 		assert.Check(t, p.NameID == nil && p.EncryptedID != "", p.ServiceProviderID)
 	}
+	for _, result := range decoded.logoutResults() {
+		assert.Check(t, is.Equal(ParticipantLogoutUnconfirmed, result.Status))
+	}
 }
 
 // With LogoutStateKey and EncryptLogoutNameID, a logout through the browser

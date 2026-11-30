@@ -157,9 +157,11 @@ func signedLogoutResponseStatus(t *testing.T, verifier *ServiceProvider, buf []b
 
 // The IdP accepts a LogoutResponse with Success and the second-level status
 // PartialLogout, made by the status-taking builders, from a participant it
-// propagates logout to. It counts it as a participant that logged out, as
-// it checks only the top-level status: the participant's session with the
-// browser has ended.
+// propagates logout to. The answer is authenticated and ends the session
+// named in the request, so the participant is not a failure: its result is
+// ParticipantLogoutPartial. But it did not end every session it held, so the
+// service provider that started the logout is answered with PartialLogout
+// (saml-core-2.0-os §3.7.3.2).
 func TestIDPAcceptsPartialLogoutFromParticipant(t *testing.T) {
 	pt := newPropagationTest(t)
 	pt.login(t, pt.sps...)
@@ -194,5 +196,5 @@ func TestIDPAcceptsPartialLogoutFromParticipant(t *testing.T) {
 	assert.Check(t, is.Equal(initiator.SloURL.Host, r.URL.Host))
 	resp, err := initiator.ParseLogoutResponse(r, []string{logoutRequest.ID})
 	assert.NilError(t, err)
-	checkPlainSuccess(t, resp.Status.StatusCode)
+	checkPartialLogout(t, resp.Status.StatusCode)
 }

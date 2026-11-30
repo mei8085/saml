@@ -46,6 +46,110 @@ type SessionParticipant struct {
 	SessionIndex string
 }
 
+// ParticipantLogoutStatus is the outcome, for one session participant, of a
+// single logout the IdP propagated (see StartLogout and ServeSLO). It says
+// how much of the session the participant had ended when the logout was
+// over, and distinguishes a participant that answered the LogoutRequest
+// from one that gave no evidence of having ended anything.
+type ParticipantLogoutStatus string
+
+const (
+	// ParticipantLogoutCompleted means the participant answered the
+	// LogoutRequest with a Success status (saml-core-2.0-os §3.7.3.2): it
+	// has ended the session, and its answer, signed with a key of its
+	// metadata and matching the outstanding request, was authenticated.
+	ParticipantLogoutCompleted ParticipantLogoutStatus = "completed"
+
+	// ParticipantLogoutPartial means the participant authenticated its
+	// answer with a Success status carrying the second-level status
+	// StatusPartialLogout (saml-core-2.0-os §3.7.3.2): it ended the
+	// session the LogoutRequest named in the browser, but not every
+	// session it covered. The participant did answer, so this is a
+	// different state from ParticipantLogoutFailed and
+	// ParticipantLogoutUnconfirmed.
+	ParticipantLogoutPartial ParticipantLogoutStatus = "partial"
+
+	// ParticipantLogoutFailed means the participant was reached and
+	// authenticated itself, but the logout did not complete: it answered
+	// the LogoutRequest with a status other than Success (a protocol
+	// failure). An answer that cannot be authenticated is not a Failed
+	// result: one arriving through the browser is rejected with HTTP 400
+	// and leaves the logout where it was, recording nothing, and a
+	// back-channel answer that cannot be authenticated leaves the
+	// participant ParticipantLogoutUnconfirmed. Other participants are
+	// still logged out.
+	ParticipantLogoutFailed ParticipantLogoutStatus = "failed"
+
+	// ParticipantLogoutUnconfirmed means no evidence that the participant
+	// ended the session was obtained, without the participant answering
+	// the LogoutRequest: it could not be contacted, its metadata or
+	// SingleLogoutService endpoint could not be found, the back-channel
+	// deadline passed, the state that tracks the logout had no room for
+	// it, or the logout was abandoned before its turn. It is distinct
+	// from ParticipantLogoutFailed, where a message was exchanged but did
+	// not complete the logout.
+	ParticipantLogoutUnconfirmed ParticipantLogoutStatus = "unconfirmed"
+)
+
+// ParticipantLogoutResult is the result, at the end of a single logout, of
+// asking one session participant to end its session (saml-profiles-2.0-os
+// §4.4). The same logout spans both the back-channel (SOAP) and the
+// browser (HTTP-Redirect and HTTP-POST) bindings: a participant the SOAP
+// binding cannot log out is tried through the browser, and the two
+// attempts are one result.
+type ParticipantLogoutResult struct {
+	// Participant identifies the service provider the LogoutRequest was
+	// sent to, by its entity ID, with the NameID and SessionIndex of the
+	// session it was asked to end.
+	Participant SessionParticipant
+
+	// Status is the outcome: ParticipantLogoutCompleted,
+	// ParticipantLogoutPartial, ParticipantLogoutFailed or
+	// ParticipantLogoutUnconfirmed.
+	Status ParticipantLogoutStatus
+
+	// Binding is the binding of the LogoutRequest that produced the
+	// result, SOAPBinding for one answered server to server, and
+	// HTTPRedirectBinding or HTTPPostBinding for one answered through the
+	// browser. It is empty when no LogoutRequest could be sent.
+	Binding string
+}
+
+// LogoutResultRecorder is an optional interface that a SessionProvider may
+// implement, in addition to SessionParticipantTracker, to be told how the
+// logout of each participant of a propagated single logout ended.
+// RecordLogoutResults is called once, when the logout finishes, with one
+// result per participant it was propagated to, including those the logout
+// could not reach. The results are also what determine the status the IdP
+// answers the service provider that started the logout: a plain Success
+// when every participant completed, otherwise Success with the
+// second-level status StatusPartialLogout.
+//
+// A participant whose answer did not pass the IdP's authentication has no
+// ParticipantLogoutCompleted or ParticipantLogoutPartial result: it is
+// ParticipantLogoutFailed or ParticipantLogoutUnconfirmed. An error from
+// RecordLogoutResults is logged, but does not change the logout: the
+// protocol response has already been decided from the results.
+type LogoutResultRecorder interface {
+	RecordLogoutResults(r *http.Request, results []ParticipantLogoutResult) error
+}
+
+// recordLogoutResults hands the results of a finished logout to the
+// SessionProvider when it implements LogoutResultRecorder. An error is
+// logged and does not change the logout.
+func (idp *IdentityProvider) recordLogoutResults(r *http.Request, results []ParticipantLogoutResult) {
+	if len(results) == 0 {
+		return
+	}
+	recorder, ok := idp.SessionProvider.(LogoutResultRecorder)
+	if !ok {
+		return
+	}
+	if err := recorder.RecordLogoutResults(r, results); err != nil {
+		idp.Logger.Printf("failed to record the results of the single logout: %s", err)
+	}
+}
+
 // SessionParticipantTracker is an optional interface that a SessionProvider
 // may implement to record the service providers each IdP session is used
 // for, which single logout needs to propagate a logout to all of them
@@ -63,6 +167,10 @@ type SessionParticipant struct {
 //
 // Without it, ServeSLO only ends the IdP session, and StartLogout contacts
 // no service provider.
+//
+// A SessionProvider may also implement LogoutResultRecorder to be told,
+// once the logout finishes, how it ended for each participant it was
+// propagated to.
 type SessionParticipantTracker interface {
 	// AddSessionParticipant records that an assertion for session was
 	// issued to participant. Recording the same participant twice should
@@ -185,7 +293,10 @@ func (idp *IdentityProvider) participantsUnknown(tracked bool, err error) bool {
 // browser is redirected to returnURL, or, if returnURL is empty, shown a page
 // that says the user is logged out, and which service providers could not
 // log the user out. returnURL is only ever set by the caller, never taken
-// from the request.
+// from the request. The outcome for each participant is also handed to a
+// SessionProvider that implements LogoutResultRecorder: completed and
+// partially completed sessions are kept apart from protocol failures and
+// participants that gave no evidence of ending their session.
 //
 // StartLogout does not end the IdP session itself. As it writes the
 // response, set any header that ends it (such as an expired session cookie)
@@ -255,13 +366,30 @@ type logoutState struct {
 	Current   *SessionParticipant `json:"current,omitempty"`
 	RequestID string              `json:"requestId,omitempty"`
 
-	// Failed are the entity IDs of the participants that could not be
-	// sent a LogoutRequest or did not answer it with success.
+	// Results are the participants the logout has already finished with,
+	// one each, with how much of their session ended. A participant is
+	// added only once, so a back-channel attempt that the browser then
+	// repeats is still one result.
+	Results []logoutParticipantResult `json:"results,omitempty"`
+
+	// Unconfirmed are the entity IDs of the participants that gave no
+	// evidence of ending their session without answering a LogoutRequest:
+	// one whose metadata could not be found or whose NameID could not be
+	// encrypted. Each counts as ParticipantLogoutUnconfirmed. Participants
+	// dropped to keep the state in its cookie are not named here; they are
+	// counted in Dropped, as their entity IDs would not fit either.
+	Unconfirmed []string `json:"unconfirmed,omitempty"`
+
+	// Failed are the entity IDs of participants a logout state written by
+	// an earlier version could not log out. It is read for a logout in
+	// progress during an upgrade (see normalizeLogoutState), and is no
+	// longer written: those participants are in Results.
 	Failed []string `json:"failed,omitempty"`
 
-	// Dropped counts the participants that were given up on because the
-	// state would not have fit in its cookie (see setLogoutStateCookie).
-	// They are not named in Failed, which would not fit either.
+	// Dropped counts the participants that were given up on, without an
+	// answer, because the state would not have fit in its cookie (see
+	// setLogoutStateCookie). They are not named, as their entity IDs would
+	// not fit, and count as ParticipantLogoutUnconfirmed.
 	Dropped int `json:"dropped,omitempty"`
 
 	// Initiator is the service provider whose LogoutRequest started the
@@ -333,6 +461,98 @@ func (p pendingParticipant) participant() (SessionParticipant, *etree.Element, e
 	return participant, doc.Root(), nil
 }
 
+// logoutParticipantResult is the result of logging one participant out, as
+// kept in the logout state cookie. Only the participant's entity ID is
+// needed there: the NameID and SessionIndex of its session are not used
+// again once the LogoutRequest has been sent.
+type logoutParticipantResult struct {
+	ServiceProviderID string                  `json:"sp"`
+	Status            ParticipantLogoutStatus `json:"status"`
+	Binding           string                  `json:"binding,omitempty"`
+}
+
+// result records in state that participant ended with status, over binding
+// (empty if no LogoutRequest was sent). A participant is recorded once: the
+// back-channel and front-channel bindings are two attempts at the same
+// logout, so a result already recorded for its entity ID is replaced, not
+// duplicated.
+func (state *logoutState) result(participant SessionParticipant, status ParticipantLogoutStatus, binding string) {
+	for i := range state.Results {
+		if state.Results[i].ServiceProviderID == participant.ServiceProviderID {
+			state.Results[i].Status = status
+			state.Results[i].Binding = binding
+			return
+		}
+	}
+	state.Results = append(state.Results, logoutParticipantResult{
+		ServiceProviderID: participant.ServiceProviderID,
+		Status:            status,
+		Binding:           binding,
+	})
+}
+
+// normalizeLogoutState carries over, once, the results a logout state
+// written by an earlier version kept differently: its Failed entity IDs
+// become ParticipantLogoutFailed results, and its Dropped count is kept
+// only when it cannot name those participants. It is called every time a
+// state is read from its cookie, so it must not add results twice.
+func normalizeLogoutState(state *logoutState) {
+	for _, serviceProviderID := range state.Failed {
+		seen := false
+		for _, r := range state.Results {
+			if r.ServiceProviderID == serviceProviderID {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			state.Results = append(state.Results, logoutParticipantResult{
+				ServiceProviderID: serviceProviderID,
+				Status:            ParticipantLogoutFailed,
+			})
+		}
+	}
+	state.Failed = nil
+}
+
+// logoutResults returns the results of state as
+// ParticipantLogoutResults. The NameID and SessionIndex of a participant
+// are no longer held once its result is recorded, so only its entity ID is
+// available. Participants dropped to keep the state in its cookie cannot be
+// named; they appear once with an empty entity ID per Dropped count, as
+// ParticipantLogoutUnconfirmed.
+func (state *logoutState) logoutResults() []ParticipantLogoutResult {
+	results := make([]ParticipantLogoutResult, 0, len(state.Results)+len(state.Unconfirmed)+state.Dropped)
+	for _, r := range state.Results {
+		results = append(results, ParticipantLogoutResult{
+			Participant: SessionParticipant{ServiceProviderID: r.ServiceProviderID},
+			Status:      r.Status,
+			Binding:     r.Binding,
+		})
+	}
+	for _, serviceProviderID := range state.Unconfirmed {
+		results = append(results, ParticipantLogoutResult{
+			Participant: SessionParticipant{ServiceProviderID: serviceProviderID},
+			Status:      ParticipantLogoutUnconfirmed,
+		})
+	}
+	for range state.Dropped {
+		results = append(results, ParticipantLogoutResult{Status: ParticipantLogoutUnconfirmed})
+	}
+	return results
+}
+
+// resultStatus reports the result recorded for the participant with the
+// given entity ID, or empty.
+func (state *logoutState) resultStatus(serviceProviderID string) ParticipantLogoutStatus {
+	for _, r := range state.Results {
+		if r.ServiceProviderID == serviceProviderID {
+			return r.Status
+		}
+	}
+	return ""
+}
+
 // sealLogoutNameIDs replaces, if EncryptLogoutNameID is set and
 // LogoutStateKey is not, the NameID of each pending participant of state
 // with the EncryptedID that the LogoutRequest to it will carry (see
@@ -340,8 +560,9 @@ func (p pendingParticipant) participant() (SessionParticipant, *etree.Element, e
 // instead, which takes far less room. A participant
 // whose service provider publishes no encryption certificate keeps its
 // NameID, which it is sent in the clear anyway. One whose metadata cannot
-// be found, or whose NameID cannot be encrypted, is given up on and added
-// to state.Failed, as it would be when its turn came.
+// be found, or whose NameID cannot be encrypted, is given up on and
+// recorded as ParticipantLogoutUnconfirmed, as it would be when its turn
+// came.
 func (idp *IdentityProvider) sealLogoutNameIDs(r *http.Request, state *logoutState) {
 	if !idp.EncryptLogoutNameID || idp.LogoutStateKey != nil {
 		return
@@ -355,7 +576,7 @@ func (idp *IdentityProvider) sealLogoutNameIDs(r *http.Request, state *logoutSta
 		encryptedID, err := idp.sealLogoutNameID(r, p)
 		if err != nil {
 			idp.Logger.Printf("cannot send logout request to %s: %s", p.ServiceProviderID, err)
-			state.Failed = append(state.Failed, p.ServiceProviderID)
+			state.markUnconfirmed(SessionParticipant{ServiceProviderID: p.ServiceProviderID})
 			continue
 		}
 		if encryptedID != "" {
@@ -417,10 +638,46 @@ type logoutInitiator struct {
 	SLOEndpoint       Endpoint `json:"endpoint"`
 }
 
-// partial reports whether some participant of the logout was not logged
-// out.
+// partial reports whether some participant of the logout did not fully
+// end its session: any result other than ParticipantLogoutCompleted, a
+// participant that could not be confirmed, or one given up on before the
+// state could name it (Dropped).
 func (state *logoutState) partial() bool {
-	return len(state.Failed) > 0 || state.Dropped > 0
+	if state.Dropped > 0 || len(state.Unconfirmed) > 0 {
+		return true
+	}
+	for _, result := range state.Results {
+		if result.Status != ParticipantLogoutCompleted {
+			return true
+		}
+	}
+	return false
+}
+
+// markUnconfirmed records that participant gave no evidence of ending its
+// session without answering a LogoutRequest.
+func (state *logoutState) markUnconfirmed(participant SessionParticipant) {
+	for _, id := range state.Unconfirmed {
+		if id == participant.ServiceProviderID {
+			return
+		}
+	}
+	state.Unconfirmed = append(state.Unconfirmed, participant.ServiceProviderID)
+}
+
+// failedParticipants returns the entity IDs of the participants whose
+// logout did not complete, in the order their results were recorded:
+// those that failed or were not confirmed. It keeps the list shown on the
+// logout page and answered to the initiator stable.
+func (state *logoutState) failedParticipants() []string {
+	var failed []string
+	for _, result := range state.Results {
+		if result.Status != ParticipantLogoutCompleted && result.Status != ParticipantLogoutPartial {
+			failed = append(failed, result.ServiceProviderID)
+		}
+	}
+	failed = append(failed, state.Unconfirmed...)
+	return failed
 }
 
 // continueLogout sends a LogoutRequest to the next participant of state that
@@ -449,13 +706,16 @@ func (idp *IdentityProvider) continueLogout(w http.ResponseWriter, r *http.Reque
 // with a LogoutRequest, and logoutParticipant returns true: the response
 // has been written, and the logout continues when the participant's
 // LogoutResponse arrives. A participant that cannot be logged out either
-// way is added to state.Failed. The SOAP request is bounded by soapCtx; once
-// it is done, the SOAP binding is not tried.
+// way is recorded in state with ParticipantLogoutUnconfirmed (nothing it
+// answered could be authenticated) or ParticipantLogoutFailed (the
+// back-channel exchange was authenticated but unsuccessful). The SOAP
+// request is bounded by soapCtx; once it is done, the SOAP binding is not
+// tried.
 func (idp *IdentityProvider) logoutParticipant(soapCtx context.Context, w http.ResponseWriter, r *http.Request, state *logoutState, pending pendingParticipant) bool {
 	participant, encryptedID, err := pending.participant()
 	if err != nil {
 		idp.Logger.Printf("cannot send logout request to %s: %s", participant.ServiceProviderID, err)
-		state.Failed = append(state.Failed, participant.ServiceProviderID)
+		state.markUnconfirmed(participant)
 		return false
 	}
 	metadata, err := idp.participantMetadata(r, participant)
@@ -464,14 +724,27 @@ func (idp *IdentityProvider) logoutParticipant(soapCtx context.Context, w http.R
 	}
 	if err != nil {
 		idp.Logger.Printf("cannot send logout request to %s: %s", participant.ServiceProviderID, err)
-		state.Failed = append(state.Failed, participant.ServiceProviderID)
+		state.markUnconfirmed(participant)
 		return false
 	}
 
 	if soapCtx.Err() != nil {
 		err = fmt.Errorf("no time left for the SOAP binding (BackChannelLogoutTimeout): %w", soapCtx.Err())
 	} else {
-		err = idp.logoutParticipantSOAP(soapCtx, metadata, participant, encryptedID)
+		var soapResp *LogoutResponse
+		soapResp, err = idp.logoutParticipantSOAP(soapCtx, metadata, participant, encryptedID)
+		if err == nil {
+			// The answer was authenticated. A Success with the
+			// second-level status PartialLogout still ended the session
+			// named in the request, but not all of it.
+			state.result(participant, soapLogoutResultStatus(soapResp), SOAPBinding)
+			return false
+		}
+		if soapResp != nil {
+			// The exchange was authenticated, but the participant did not
+			// answer with Success: a protocol failure, not a missing answer.
+			state.result(participant, ParticipantLogoutFailed, SOAPBinding)
+		}
 	}
 	switch {
 	case err == nil:
@@ -483,10 +756,28 @@ func (idp *IdentityProvider) logoutParticipant(soapCtx context.Context, w http.R
 
 	if err := idp.sendLogoutRequest(w, r, state, participant, encryptedID, metadata); err != nil {
 		idp.Logger.Printf("cannot send logout request to %s: %s", participant.ServiceProviderID, err)
-		state.Failed = append(state.Failed, participant.ServiceProviderID)
+		// The browser was never sent the LogoutRequest, so no answer is
+		// outstanding: the participant gave no evidence of ending the
+		// session. A back-channel failure that was authenticated keeps its
+		// ParticipantLogoutFailed result.
+		if state.resultStatus(participant.ServiceProviderID) != ParticipantLogoutFailed {
+			state.markUnconfirmed(participant)
+		}
 		return false
 	}
 	return true
+}
+
+// soapLogoutResultStatus maps an authenticated SOAP LogoutResponse whose
+// top-level status is Success to ParticipantLogoutCompleted, or
+// ParticipantLogoutPartial when it carries the second-level status
+// StatusPartialLogout (saml-core-2.0-os §3.7.3.2).
+func soapLogoutResultStatus(resp *LogoutResponse) ParticipantLogoutStatus {
+	if resp != nil && resp.Status.StatusCode.StatusCode != nil &&
+		resp.Status.StatusCode.StatusCode.Value == StatusPartialLogout {
+		return ParticipantLogoutPartial
+	}
+	return ParticipantLogoutCompleted
 }
 
 // participantMetadata returns the metadata of the service provider of
@@ -667,9 +958,12 @@ type IdpLogoutRequestForm struct {
 
 // IdpLogoutComplete is what IdentityProvider.LogoutCompleteTemplate is
 // executed with at the end of an IdP-initiated logout. Failed names the
-// service providers that could not be logged out, if any.
+// service providers whose logout did not complete, if any, and Results
+// holds the result for every participant: the completed ones as well as
+// those that failed or were not confirmed.
 type IdpLogoutComplete struct {
-	Failed []string
+	Failed  []string
+	Results []ParticipantLogoutResult
 }
 
 var defaultLogoutRequestFormTemplate = template.Must(template.New("saml-logout-request-form").Parse(`` +
@@ -747,10 +1041,14 @@ var defaultLogoutCompleteTemplate = template.Must(template.New("saml-logout-comp
 
 // finishLogout ends a single logout once every participant has been
 // contacted: it answers the service provider that started it, with
-// PartialLogout if some participant failed, or, for IdP-initiated logout,
-// sends the browser to ReturnURL or shows that the user is logged out.
+// PartialLogout if some participant failed or was not confirmed, or, for
+// IdP-initiated logout, sends the browser to ReturnURL or shows that the
+// user is logged out. The per-participant results are given to a
+// SessionProvider that implements LogoutResultRecorder.
 func (idp *IdentityProvider) finishLogout(w http.ResponseWriter, r *http.Request, state *logoutState) {
 	idp.clearLogoutStateCookie(w, r)
+	results := state.logoutResults()
+	idp.recordLogoutResults(r, results)
 
 	if in := state.Initiator; in != nil {
 		endpoint := in.SLOEndpoint
@@ -769,7 +1067,9 @@ func (idp *IdentityProvider) finishLogout(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	failed := state.Failed
+	failed := state.failedParticipants()
+	// A state written by an earlier version counted participants it could
+	// not name in the cookie with Dropped instead.
 	if state.Dropped > 0 {
 		failed = append(append([]string(nil), failed...), fmt.Sprintf("%d other services", state.Dropped))
 	}
@@ -785,7 +1085,7 @@ func (idp *IdentityProvider) finishLogout(w http.ResponseWriter, r *http.Request
 		tmpl = defaultLogoutCompleteTemplate
 	}
 	out := bytes.NewBuffer(nil)
-	if err := tmpl.Execute(out, IdpLogoutComplete{Failed: failed}); err != nil {
+	if err := tmpl.Execute(out, IdpLogoutComplete{Failed: failed, Results: results}); err != nil {
 		idp.Logger.Printf("failed to write logout page: %s", err)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
@@ -826,7 +1126,8 @@ func isLogoutResponseMessage(r *http.Request) bool {
 // to which the IdP sent a LogoutRequest while propagating a logout, and
 // continues the logout. A LogoutResponse that is not the answer to the
 // outstanding LogoutRequest, or not validly signed by its service provider,
-// is answered with HTTP 400 and leaves the logout where it was.
+// is answered with HTTP 400 and leaves the logout where it was, so that an
+// unauthenticated answer never records the participant as logged out.
 func (idp *IdentityProvider) serveLogoutResponse(w http.ResponseWriter, r *http.Request) {
 	state, err := idp.readLogoutState(r)
 	if err != nil {
@@ -840,9 +1141,22 @@ func (idp *IdentityProvider) serveLogoutResponse(w http.ResponseWriter, r *http.
 		http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 		return
 	}
-	if resp.Status.StatusCode.Value != StatusSuccess {
-		idp.Logger.Printf("logout response from %s has status %s", state.Current.ServiceProviderID, resp.Status.StatusCode.Value)
-		state.Failed = append(state.Failed, state.Current.ServiceProviderID)
+	participant := *state.Current
+	binding := HTTPRedirectBinding
+	if r.Method == http.MethodPost {
+		binding = HTTPPostBinding
+	}
+	switch {
+	case resp.Status.StatusCode.Value != StatusSuccess:
+		// An authenticated answer that reports the logout did not happen.
+		idp.Logger.Printf("logout response from %s has status %s", participant.ServiceProviderID, resp.Status.StatusCode.Value)
+		state.result(participant, ParticipantLogoutFailed, binding)
+	case resp.Status.StatusCode.StatusCode != nil && resp.Status.StatusCode.StatusCode.Value == StatusPartialLogout:
+		// The authenticated answer says the named session ended but not
+		// every session the participant held (saml-core-2.0-os §3.7.3.2).
+		state.result(participant, ParticipantLogoutPartial, binding)
+	default:
+		state.result(participant, ParticipantLogoutCompleted, binding)
 	}
 	idp.continueLogout(w, r, state)
 }
@@ -1230,6 +1544,7 @@ func (idp *IdentityProvider) decodeLogoutState(value string) (*logoutState, erro
 	if err := json.Unmarshal(payload, state); err != nil {
 		return nil, fmt.Errorf("malformed logout state: %w", err)
 	}
+	normalizeLogoutState(state)
 	if !idp.now().Before(state.Expires) {
 		return nil, fmt.Errorf("logout state expired at %s", state.Expires)
 	}

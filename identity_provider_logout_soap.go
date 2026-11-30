@@ -52,18 +52,22 @@ func (idp *IdentityProvider) soapLogoutEndpoint(metadata *EntityDescriptor) *End
 // signed LogoutRequest to the SOAP SingleLogoutService that metadata, the
 // metadata of the participant's service provider, lists, and checks the
 // LogoutResponse that comes back (see parseSOAPLogoutResponse). It returns
-// nil only if the service provider answered with a Success status. It
-// returns ErrNoSOAPLogoutEndpoint if metadata lists no SOAP endpoint, or
-// only ones that are not https (see AllowInsecureSOAPEndpoints).
+// the authenticated LogoutResponse with a nil error only if the service
+// provider answered with a Success status. On any other outcome it returns
+// the response, when one was authenticated, with the error: the caller can
+// then tell a participant that answered unsuccessfully (the response is
+// non-nil) from one that did not answer at all. It returns
+// ErrNoSOAPLogoutEndpoint if metadata lists no SOAP endpoint, or only ones
+// that are not https (see AllowInsecureSOAPEndpoints).
 //
 // encryptedID, if not nil, is the NameID of participant, already encrypted
 // (see participantLogoutRequest).
-func (idp *IdentityProvider) logoutParticipantSOAP(ctx context.Context, metadata *EntityDescriptor, participant SessionParticipant, encryptedID *etree.Element) error {
+func (idp *IdentityProvider) logoutParticipantSOAP(ctx context.Context, metadata *EntityDescriptor, participant SessionParticipant, encryptedID *etree.Element) (*LogoutResponse, error) {
 	logout, err := idp.prepareSOAPLogout(metadata, participant, encryptedID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return logout.send(ctx)
+	return logout.exchange(ctx)
 }
 
 // soapLogout is a signed LogoutRequest ready to be sent to a participant
@@ -108,12 +112,6 @@ func (idp *IdentityProvider) prepareSOAPLogout(metadata *EntityDescriptor, parti
 		requestID:   logoutRequest.ID,
 		signed:      signed,
 	}, nil
-}
-
-// send sends the LogoutRequest and checks the LogoutResponse.
-func (l *soapLogout) send(ctx context.Context) error {
-	_, err := l.exchange(ctx)
-	return err
 }
 
 // exchange sends the LogoutRequest and returns the checked LogoutResponse.

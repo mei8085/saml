@@ -233,7 +233,8 @@ type IdentityProvider struct {
 
 	// LogoutCompleteTemplate, if set, replaces the default page shown at
 	// the end of an IdP-initiated logout that has no return URL (see
-	// StartLogout). It is executed with an IdpLogoutComplete.
+	// StartLogout). It is executed with an IdpLogoutComplete, whose
+	// Results hold one ParticipantLogoutResult per participant.
 	LogoutCompleteTemplate *template.Template
 
 	// AdvertiseSimpleSignSSO, if true, adds an HTTP-POST-SimpleSign

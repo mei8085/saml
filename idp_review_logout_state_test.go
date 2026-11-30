@@ -77,7 +77,8 @@ func TestLogoutStateCookieIsCompact(t *testing.T) {
 }
 
 // When the state still does not fit, the last participants are given up on
-// and reported as failed, rather than setting a cookie the browser drops.
+// and reported as not confirmed, rather than setting a cookie the browser
+// drops. They are counted, not named, as their entity IDs would not fit.
 func TestLogoutStateCookieGivesUpOnParticipantsThatDoNotFit(t *testing.T) {
 	test := NewIdentityProviderTest(t, applyKey)
 	state := logoutStateWith(t, 200, true)
@@ -90,6 +91,9 @@ func TestLogoutStateCookieGivesUpOnParticipantsThatDoNotFit(t *testing.T) {
 	assert.NilError(t, err)
 	assert.Check(t, is.Equal(state.Dropped, decoded.Dropped))
 	assert.Check(t, decoded.partial())
+	for _, result := range decoded.logoutResults() {
+		assert.Check(t, is.Equal(ParticipantLogoutUnconfirmed, result.Status))
+	}
 }
 
 // A state written before it was deflated (plain base64 JSON, no prefix) is
