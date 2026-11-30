@@ -388,7 +388,8 @@ func TestSpcovHandleArtifactRequestTransportErrors(t *testing.T) {
 		sp.IDPMetadata = spcovIDPMetadata(e.idpCert)
 		sp.IDPMetadata.IDPSSODescriptors[0].ArtifactResolutionServices = nil
 		_, err := sp.handleArtifactRequest(ctx, "the-artifact", nil)
-		assert.Check(t, is.ErrorIs(spcovPrivateErr(t, err), ErrInsecureSOAPEndpoint))
+		assert.Check(t, is.ErrorIs(spcovPrivateErr(t, err), ErrArtifactResolution))
+		assert.Check(t, is.ErrorIs(spcovPrivateErr(t, err), ErrMissingElement))
 	})
 
 	transportErr := errors.New("connection refused by test")

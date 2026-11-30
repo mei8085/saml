@@ -1926,7 +1926,14 @@ func TestMakeArtifactResolveRequest(t *testing.T) {
 	sp := ServiceProvider{
 		MetadataURL: mustParseURL("https://example.com/saml2/metadata"),
 		AcsURL:      mustParseURL("https://example.com/saml2/acs"),
-		IDPMetadata: &EntityDescriptor{},
+		IDPMetadata: &EntityDescriptor{
+			EntityID: "https://idp.example.com/metadata",
+			IDPSSODescriptors: []IDPSSODescriptor{{
+				ArtifactResolutionServices: []Endpoint{
+					{Binding: SOAPBinding, Location: "https://idp.example.com/artifact"},
+				},
+			}},
+		},
 	}
 
 	req, err := sp.MakeArtifactResolveRequest("artifactId")
@@ -1941,11 +1948,18 @@ func TestMakeSignedArtifactResolveRequest(t *testing.T) {
 	test := NewServiceProviderTest(t)
 
 	sp := ServiceProvider{
-		Key:             test.Key,
-		Certificate:     test.Certificate,
-		MetadataURL:     mustParseURL("https://example.com/saml2/metadata"),
-		AcsURL:          mustParseURL("https://example.com/saml2/acs"),
-		IDPMetadata:     &EntityDescriptor{},
+		Key:         test.Key,
+		Certificate: test.Certificate,
+		MetadataURL: mustParseURL("https://example.com/saml2/metadata"),
+		AcsURL:      mustParseURL("https://example.com/saml2/acs"),
+		IDPMetadata: &EntityDescriptor{
+			EntityID: "https://idp.example.com/metadata",
+			IDPSSODescriptors: []IDPSSODescriptor{{
+				ArtifactResolutionServices: []Endpoint{
+					{Binding: SOAPBinding, Location: "https://idp.example.com/artifact"},
+				},
+			}},
+		},
 		SignatureMethod: dsig.RSASHA1SignatureMethod,
 	}
 
@@ -1961,11 +1975,18 @@ func TestMakeSignedArtifactResolveRequestWithBogusSignatureMethod(t *testing.T) 
 	test := NewServiceProviderTest(t)
 
 	sp := ServiceProvider{
-		Key:             test.Key,
-		Certificate:     test.Certificate,
-		MetadataURL:     mustParseURL("https://example.com/saml2/metadata"),
-		AcsURL:          mustParseURL("https://example.com/saml2/acs"),
-		IDPMetadata:     &EntityDescriptor{},
+		Key:         test.Key,
+		Certificate: test.Certificate,
+		MetadataURL: mustParseURL("https://example.com/saml2/metadata"),
+		AcsURL:      mustParseURL("https://example.com/saml2/acs"),
+		IDPMetadata: &EntityDescriptor{
+			EntityID: "https://idp.example.com/metadata",
+			IDPSSODescriptors: []IDPSSODescriptor{{
+				ArtifactResolutionServices: []Endpoint{
+					{Binding: SOAPBinding, Location: "https://idp.example.com/artifact"},
+				},
+			}},
+		},
 		SignatureMethod: "bogus",
 	}
 

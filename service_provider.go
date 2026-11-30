@@ -505,6 +505,13 @@ type ServiceProvider struct {
 	// falling back to the first SOAP ArtifactResolutionService when none
 	// has that index, and a SAMLart longer than 256 bytes or with bytes
 	// outside printable ASCII is refused without contacting the IdP.
+	//
+	// ArtifactResolutionTarget explains every such decision: the IdP
+	// metadata it was taken against, the endpoint and binding the
+	// ArtifactResolve goes to, and whether the artifact itself determined
+	// that endpoint or a compatibility fallback was used. ParseResponse and
+	// MakeArtifactResolveRequest both act on that same decision, so the
+	// explanation always matches the request that is actually sent.
 	RequireStandardArtifacts bool
 
 	// EncryptLogoutNameID, if true, makes MakeLogoutRequest,
@@ -846,7 +853,14 @@ func (sp *ServiceProvider) GetArtifactBindingLocation(binding string) string {
 	if sp.IDPMetadata == nil {
 		return ""
 	}
-	for _, idpSSODescriptor := range sp.IDPMetadata.IDPSSODescriptors {
+	return getArtifactBindingLocation(sp.IDPMetadata, binding)
+}
+
+// getArtifactBindingLocation returns the location of the first
+// ArtifactResolutionService of idpMetadata with binding, or "" if there is
+// none.
+func getArtifactBindingLocation(idpMetadata *EntityDescriptor, binding string) string {
+	for _, idpSSODescriptor := range idpMetadata.IDPSSODescriptors {
 		// The deprecated IDPSSODescriptor.ArtifactResolutionServices is
 		// consulted first, so that a caller that changed it after parsing
 		// the metadata gets what it set. The indexed endpoints are used when
@@ -1054,11 +1068,13 @@ func fingerprintFormat(fp []byte) (string, error) {
 }
 
 // MakeArtifactResolveRequest produces a new ArtifactResolve object to send
-// to the IdP's ArtifactResolutionService for the SOAP binding, the one
-// GetArtifactBindingLocation returns, whose Location is also the request's
-// Destination (saml-core §3.2.1). ParseResponse, which knows the artifact,
-// sends it instead to the endpoint whose index the artifact names, and sets
-// Destination to that one.
+// to the IdP's ArtifactResolutionService for the SOAP binding. The
+// ArtifactResolutionService, and the request's Destination
+// (saml-core §3.2.1), are the endpoint ArtifactResolutionTarget chooses for
+// artifactID: the one the artifact's EndpointIndex names for a type 0x0004
+// artifact of the IdP, otherwise the first SOAP
+// ArtifactResolutionService. ParseResponse makes the same decision, so a
+// request built here is addressed exactly as one ParseResponse sends itself.
 //
 // The request is signed with SignArtifactResolve whenever Key is set,
 // whether or not SignatureMethod is: the IdP must authenticate the requester
@@ -1067,7 +1083,11 @@ func fingerprintFormat(fp []byte) (string, error) {
 // authenticated some other way, such as with a TLS client certificate in
 // HTTPClient.
 func (sp *ServiceProvider) MakeArtifactResolveRequest(artifactID string) (*ArtifactResolve, error) {
-	return sp.makeArtifactResolveRequest(artifactID, sp.artifactResolutionLocation(nil))
+	target, _, err := sp.artifactResolutionTarget(artifactID)
+	if err != nil {
+		return nil, err
+	}
+	return sp.makeArtifactResolveRequest(artifactID, target.Endpoint.Location)
 }
 
 // makeArtifactResolveRequest is MakeArtifactResolveRequest for the
@@ -1528,12 +1548,17 @@ func (sp *ServiceProvider) clientAddressOf(req *http.Request) string {
 func (sp *ServiceProvider) handleArtifactRequest(ctx context.Context, artifactID string, possibleRequestIDs []string) (*Assertion, error) {
 	retErr := &InvalidResponseError{Now: sp.now()}
 
-	artifact, err := sp.checkArtifact(artifactID)
+	// One decision, made once: the target ArtifactResolutionTarget returns
+	// is the endpoint the SOAP ArtifactResolve below is posted to, so the
+	// explanation a caller can inspect and the actual request can never
+	// diverge. The decoded artifact is returned alongside it for the
+	// replay record.
+	target, artifact, err := sp.artifactResolutionTarget(artifactID)
 	if err != nil {
 		retErr.PrivateErr = classify(fmt.Errorf("invalid artifact: %w", err), ErrArtifactResolution)
 		return nil, retErr
 	}
-	location := sp.artifactResolutionLocation(artifact)
+	location := target.Endpoint.Location
 	if err := checkSOAPEndpoint(location, sp.AllowInsecureSOAPEndpoints); err != nil {
 		retErr.PrivateErr = classify(fmt.Errorf("cannot resolve artifact: %w", err), ErrArtifactResolution)
 		return nil, retErr
