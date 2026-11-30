@@ -84,6 +84,35 @@ type Assertion struct {
 
 	// Raw is the assertion as package saml returned it.
 	Raw *saml.Assertion
+
+	// skew, issueDelay and acceptedAt hold the clock skew, issue delay and
+	// clock reading ParseResponse applied, and accepted the bearer
+	// SubjectConfirmationData that passed every check. SessionWindow uses
+	// them so its explanation matches the acceptance that made this
+	// Assertion. They are zero on an Assertion ParseResponse did not make.
+	skew       time.Duration
+	issueDelay time.Duration
+	acceptedAt time.Time
+	accepted   *saml.SubjectConfirmationData
+}
+
+// acceptedBearerConfirmation returns the SubjectConfirmationData of the
+// bearer SubjectConfirmation that check passes and that answers one of
+// requestIDs, or an IdP-initiated response with no InResponseTo when the
+// check allows one: the confirmation package saml could have accepted the
+// assertion for. It is the same selection InResponseTo reports.
+func acceptedBearerConfirmation(a *saml.Assertion, requestIDs []string, check bearerCheck) *saml.SubjectConfirmationData {
+	if a.Subject == nil {
+		return nil
+	}
+	for _, sc := range a.Subject.SubjectConfirmations {
+		if sc.Method == bearerMethod && sc.SubjectConfirmationData != nil &&
+			check.answersRequest(sc.SubjectConfirmationData, requestIDs) &&
+			check.passes(sc.SubjectConfirmationData) {
+			return sc.SubjectConfirmationData
+		}
+	}
+	return nil
 }
 
 // bearerMethod is the Method of a bearer SubjectConfirmation.
@@ -99,6 +128,11 @@ type bearerCheck struct {
 	skew       time.Duration
 	start, end time.Time
 	address    func(*saml.SubjectConfirmationData) bool
+
+	// unsolicited mirrors saml.ServiceProvider.AllowIDPInitiated: when
+	// true, a bearer confirmation with no InResponseTo names an IdP-
+	// initiated response package saml accepts.
+	unsolicited bool
 }
 
 // passes reports whether d passes c.
@@ -109,15 +143,30 @@ func (c bearerCheck) passes(d *saml.SubjectConfirmationData) bool {
 		(c.address == nil || c.address(d))
 }
 
+// answersRequest reports whether the InResponseTo of d names a request the
+// SP made, or is empty for an IdP-initiated response when unsolicited is
+// set: the same decision validateAssertionInResponseTo makes.
+func (c bearerCheck) answersRequest(d *saml.SubjectConfirmationData, requestIDs []string) bool {
+	if slices.Contains(requestIDs, d.InResponseTo) {
+		return true
+	}
+	return c.unsolicited && d.InResponseTo == ""
+}
+
 // newAssertion returns the Assertion for a, which package saml verified
 // for the service provider spEntityID as answering one of requestIDs, or
-// as unsolicited, by a bearer confirmation that passes check.
-func newAssertion(a *saml.Assertion, spEntityID string, requestIDs []string, check bearerCheck) *Assertion {
+// as unsolicited, by a bearer confirmation that passes check. window
+// carries the time limits and clock reading of the acceptance, which
+// SessionWindow explains.
+func newAssertion(a *saml.Assertion, spEntityID string, requestIDs []string, check bearerCheck, window sessionWindowSettings) *Assertion {
 	out := &Assertion{
 		ID:         a.ID,
 		Issuer:     a.Issuer.Value,
 		SPEntityID: spEntityID,
 		Raw:        a,
+		skew:       window.skew,
+		issueDelay: window.issueDelay,
+		acceptedAt: window.acceptedAt,
 	}
 	if a.Subject != nil {
 		if a.Subject.NameID != nil {
@@ -129,13 +178,9 @@ func newAssertion(a *saml.Assertion, spEntityID string, requestIDs []string, che
 		// of requestIDs, or none; report the request it answers. Another
 		// confirmation, which package saml did not accept, may name
 		// another request.
-		for _, sc := range a.Subject.SubjectConfirmations {
-			if sc.Method == bearerMethod && sc.SubjectConfirmationData != nil &&
-				slices.Contains(requestIDs, sc.SubjectConfirmationData.InResponseTo) &&
-				check.passes(sc.SubjectConfirmationData) {
-				out.InResponseTo = sc.SubjectConfirmationData.InResponseTo
-				break
-			}
+		if accepted := acceptedBearerConfirmation(a, requestIDs, check); accepted != nil {
+			out.InResponseTo = accepted.InResponseTo
+			out.accepted = accepted
 		}
 	}
 	if a.Conditions != nil {

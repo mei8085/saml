@@ -192,6 +192,24 @@
 // client of WithHTTPClient. It accepts an unsolicited (IdP-initiated)
 // Response only with AllowUnsolicited.
 //
+// # Sessions
+//
+// The local session is the application's, but how long the IdP lets it be
+// used comes from the assertion. Assertion.SessionWindow explains it:
+// From when the assertion was accepted, End, the earliest bound the
+// accepted assertion carries, and the Limits that name where each bound
+// comes from — the IssueInstant plus MaxIssueDelay, the Conditions
+// NotOnOrAfter, the NotOnOrAfter of the bearer SubjectConfirmationData
+// that was actually accepted, and the earliest AuthnStatement
+// SessionNotOnOrAfter — each with the clock skew the Config allowed moved
+// into its effective time. The explanation matches the checks that
+// accepted the assertion, including a configured WithClockSkew, and is
+// available only on an Assertion ParseResponse returned: a refused
+// Response leaves no session and no explanation, and SessionWindow never
+// changes the assertion or extends a session. A Conditions or
+// SubjectConfirmationData time bounds acceptance of the assertion; only
+// SessionNotOnOrAfter asks the SP to end the session it created.
+//
 // # Single Logout and other extensions
 //
 // Single logout is in a separate package, github.com/crewjam/saml/x/samlsp/slo,

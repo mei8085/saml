@@ -634,9 +634,18 @@ func (c *Config) ParseResponse(ctx context.Context, r *http.Request, opts ...Res
 			return nil, &saml.InvalidResponseError{PrivateErr: err, Now: now}
 		}
 	}
-	return newAssertion(a, sp.EntityID, o.requestIDs, bearerCheck{
+	check := bearerCheck{
 		recipient: sp.AcsURL.String(), skew: skew, start: start, end: now,
 		address: func(d *saml.SubjectConfirmationData) bool { return sp.ConfirmsClientAddress(d, r) },
+		// sp.AllowIDPInitiated is set from AllowUnsolicited, or by the
+		// ServiceProvider's own setting; it is what let package saml
+		// accept a confirmation with no InResponseTo.
+		unsolicited: sp.AllowIDPInitiated,
+	}
+	return newAssertion(a, sp.EntityID, o.requestIDs, check, sessionWindowSettings{
+		skew:       skew,
+		issueDelay: timelimit.SPIssueDelay(sp),
+		acceptedAt: now,
 	}), nil
 }
 

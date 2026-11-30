@@ -70,7 +70,12 @@ func Example() {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// Start the application's own session here.
+		// How long the session may be used, and which claim sets each bound.
+		window := assertion.SessionWindow()
+		for _, limit := range window.Limits {
+			log.Printf("session bound from %s: effective at %s", limit.Source, limit.EffectiveAt)
+		}
+		// Start the application's own session here, ending it by window.End.
 		_, _ = fmt.Fprintf(w, "hello %s (%s)", assertion.Subject, strings.Join(user.Groups, ", "))
 	})
 }
