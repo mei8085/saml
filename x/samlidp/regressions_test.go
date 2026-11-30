@@ -74,6 +74,15 @@ func TestCustomBindingDefaultACS(t *testing.T) {
 	if req.ACSURL != artifactACS || req.ACSBinding != saml.HTTPArtifactBinding {
 		t.Fatalf("ACS = %s %s, want %s %s", req.ACSBinding, req.ACSURL, saml.HTTPArtifactBinding, artifactACS)
 	}
+	// The explanation names the endpoint the Response is sent to: the one
+	// with the custom binding, not the HTTP-POST endpoint package saml
+	// chose first and this replaced.
+	if req.ACSSelection == nil {
+		t.Fatal("no ACSSelection")
+	}
+	if req.ACSSelection.Location != artifactACS || req.ACSSelection.Binding != saml.HTTPArtifactBinding {
+		t.Fatalf("explanation names %s %s, want %s %s", req.ACSSelection.Binding, req.ACSSelection.Location, saml.HTTPArtifactBinding, artifactACS)
+	}
 	resp, err := p.idp.Response(ctx, req, testSubject, custom)
 	if err != nil {
 		t.Fatal(err)

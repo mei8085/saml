@@ -181,9 +181,10 @@ func (req *IdpAuthnRequest) checkSendableACS() error {
 // UnsupportedBinding (saml-core §3.2.2.2). It sets ACSEndpoint to the
 // service provider's default assertion consumer service among those the IdP
 // can send to, so that the Response goes to an endpoint from the metadata,
-// never to one the request alone names. It returns nil, so that the request
-// gets HTTP 400, if there is no such endpoint or the request has no ID to
-// answer.
+// never to one the request alone names, and records the new choice in
+// ACSSelection so the explanation names that endpoint too. It returns nil,
+// so that the request gets HTTP 400, if there is no such endpoint or the
+// request has no ID to answer.
 //
 // It is only used once the request has passed every other check of
 // Validate: it is current, SAML 2.0, has an ID and a Destination as

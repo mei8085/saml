@@ -997,7 +997,8 @@ func (idp *IdentityProvider) ServeIDPInitiated(w http.ResponseWriter, r *http.Re
 // default assertion consumer service resolved: the default endpoint, by the
 // saml-metadata §2.2.3 rule, among those with the HTTP-POST or
 // HTTP-POST-SimpleSign binding. It is the part of ServeIDPInitiated that
-// runs before the SessionProvider is asked for a session.
+// runs before the SessionProvider is asked for a session. The resolution is
+// explained by the returned request's ACSSelection.
 //
 // It returns an error matching ErrUnknownServiceProvider (and os.ErrNotExist)
 // if the ServiceProviderProvider does not know serviceProviderID,
@@ -1032,7 +1033,7 @@ func (idp *IdentityProvider) NewIdpInitiatedRequest(r *http.Request, serviceProv
 	// <md:AssertionConsumerService> endpoint of the service provider
 	// designated as the default" (saml-profiles §4.1.5): the default among
 	// the endpoints the IdP can send a Response to, by the saml-metadata
-	// §2.2.3 rule.
+	// §2.2.3 rule. ACSSelection records which endpoint that was and why.
 	if !req.selectDefaultACSEndpoint() {
 		return nil, classify(errors.New("saml metadata does not contain an Assertion Customer Service url"), ErrUnknownAssertionConsumerService)
 	}
@@ -1063,6 +1064,14 @@ type IdpAuthnRequest struct {
 	AssertionEl             *etree.Element
 	ResponseEl              *etree.Element
 	Now                     time.Time
+
+	// ACSSelection, if not nil, explains how ACSEndpoint was chosen: the
+	// service provider metadata, the SPSSODescriptor and endpoint in it,
+	// and the rule that selected the endpoint (see ACSSelection). It is set
+	// with ACSEndpoint and SPSSODescriptor by selectACSEndpointBy, so it
+	// names the endpoint the Response is sent to. It is nil until an
+	// endpoint has been chosen.
+	ACSSelection *ACSSelection
 
 	// RequestSigned is set by Validate when it has verified a signature
 	// of the request: the query string signature of the HTTP-Redirect
@@ -1322,7 +1331,8 @@ func (req *IdpAuthnRequest) resolveServiceProvider() error {
 }
 
 // getACSEndpoint finds the AssertionConsumerService endpoint the response is
-// sent to and sets SPSSODescriptor and ACSEndpoint.
+// sent to and sets SPSSODescriptor, ACSEndpoint and the recorded explanation
+// (see ACSSelection).
 //
 // An endpoint named by AssertionConsumerServiceIndex is used whatever its
 // binding, and an endpoint named by AssertionConsumerServiceURL is chosen as
@@ -1336,7 +1346,7 @@ func (req *IdpAuthnRequest) resolveServiceProvider() error {
 // matching errUnsupportedACSBinding.
 func (req *IdpAuthnRequest) getACSEndpoint() error {
 	if index := req.Request.AssertionConsumerServiceIndex; index != "" {
-		if req.selectACSEndpoint(func(ep *IndexedEndpoint) bool { return strconv.Itoa(ep.Index) == index }) {
+		if req.selectACSEndpointBy(ACSSelectedByIndex, func(ep *IndexedEndpoint) bool { return strconv.Itoa(ep.Index) == index }) {
 			return nil
 		}
 	}
@@ -1346,7 +1356,7 @@ func (req *IdpAuthnRequest) getACSEndpoint() error {
 			return nil
 		}
 		if req.strictACSBinding() {
-			if _, ep := req.findACSEndpoint(func(ep *IndexedEndpoint) bool { return ep.Location == acsURL }); ep != nil {
+			if _, _, ep := req.findACSEndpoint(func(ep *IndexedEndpoint) bool { return ep.Location == acsURL }); ep != nil {
 				return classify(fmt.Errorf("no assertion consumer service at %q has binding %q", acsURL, req.Request.ProtocolBinding),
 					ErrUnsupported, errUnsupportedACSBinding)
 			}
@@ -1394,19 +1404,19 @@ func (req *IdpAuthnRequest) strictACSBinding() bool {
 func (req *IdpAuthnRequest) selectACSEndpointByURL(acsURL string) bool {
 	binding := req.Request.ProtocolBinding
 	if req.strictACSBinding() {
-		return req.selectACSEndpoint(func(ep *IndexedEndpoint) bool {
+		return req.selectACSEndpointBy(ACSSelectedByURL, func(ep *IndexedEndpoint) bool {
 			return ep.Location == acsURL && ep.Binding == binding
 		})
 	}
 
 	preferPost := binding == "" || binding == HTTPPostBinding
 	atURL := func(simpleSign bool) bool {
-		if !simpleSign && preferPost && req.selectACSEndpoint(func(ep *IndexedEndpoint) bool {
+		if !simpleSign && preferPost && req.selectACSEndpointBy(ACSSelectedByURL, func(ep *IndexedEndpoint) bool {
 			return ep.Location == acsURL && ep.Binding == HTTPPostBinding
 		}) {
 			return true
 		}
-		return req.selectACSEndpoint(func(ep *IndexedEndpoint) bool {
+		return req.selectACSEndpointBy(ACSSelectedByURL, func(ep *IndexedEndpoint) bool {
 			return ep.Location == acsURL && (ep.Binding == HTTPPostSimpleSignBinding) == simpleSign
 		})
 	}
@@ -1429,38 +1439,45 @@ func (req *IdpAuthnRequest) selectACSEndpointByURL(acsURL string) bool {
 // attribute set to false. If no such endpoints exist, the default endpoint
 // is the first element in the sequence."
 func (req *IdpAuthnRequest) selectDefaultACSEndpoint() bool {
-	return req.selectACSEndpoint(func(ep *IndexedEndpoint) bool {
+	return req.selectACSEndpointBy(ACSSelectedByDefaultIsDefaultTrue, func(ep *IndexedEndpoint) bool {
 		return isSendableBinding(ep.Binding) && ep.IsDefault != nil && *ep.IsDefault
-	}) || req.selectACSEndpoint(func(ep *IndexedEndpoint) bool {
+	}) || req.selectACSEndpointBy(ACSSelectedByDefaultNotFalse, func(ep *IndexedEndpoint) bool {
 		return isSendableBinding(ep.Binding) && (ep.IsDefault == nil || *ep.IsDefault)
-	}) || req.selectACSEndpoint(func(ep *IndexedEndpoint) bool {
+	}) || req.selectACSEndpointBy(ACSSelectedByDefaultFirst, func(ep *IndexedEndpoint) bool {
 		return isSendableBinding(ep.Binding)
 	})
 }
 
-// selectACSEndpoint sets SPSSODescriptor and ACSEndpoint to the first
+// selectACSEndpointBy sets SPSSODescriptor and ACSEndpoint to the first
 // AssertionConsumerService endpoint in the service provider metadata for
-// which match returns true, and reports whether there is one.
-func (req *IdpAuthnRequest) selectACSEndpoint(match func(*IndexedEndpoint) bool) bool {
-	spssoDescriptor, endpoint := req.findACSEndpoint(match)
+// which match returns true, and reports whether there is one. It also
+// records, with basis, how it chose, for ACSSelection.
+//
+// It is the only place in this package that sets SPSSODescriptor and
+// ACSEndpoint, so that the explanation describes the endpoint the Response
+// is sent to.
+func (req *IdpAuthnRequest) selectACSEndpointBy(basis ACSSelectionBasis, match func(*IndexedEndpoint) bool) bool {
+	descriptorIndex, spssoDescriptor, endpoint := req.findACSEndpoint(match)
 	if endpoint == nil {
 		return false
 	}
 	req.SPSSODescriptor = spssoDescriptor
 	req.ACSEndpoint = endpoint
+	req.setACSSelection(descriptorIndex, endpoint, basis)
 	return true
 }
 
 // findACSEndpoint returns copies of the first AssertionConsumerService
 // endpoint in the service provider metadata for which match returns true
-// and of its SPSSODescriptor, or nils if there is none.
+// and of its SPSSODescriptor, with the index of that descriptor, or nils
+// and -1 if there is none.
 //
 // An endpoint whose Location is not an http or https URL is skipped, as for
 // SingleLogoutService endpoints: metadata built in Go, rather than parsed,
 // has not had its locations checked, and the Location becomes the
 // Response's Destination and the action of the form that posts it.
-func (req *IdpAuthnRequest) findACSEndpoint(match func(*IndexedEndpoint) bool) (*SPSSODescriptor, *IndexedEndpoint) {
-	for _, spssoDescriptor := range req.ServiceProviderMetadata.SPSSODescriptors {
+func (req *IdpAuthnRequest) findACSEndpoint(match func(*IndexedEndpoint) bool) (int, *SPSSODescriptor, *IndexedEndpoint) {
+	for descriptorIndex, spssoDescriptor := range req.ServiceProviderMetadata.SPSSODescriptors {
 		for _, endpoint := range spssoDescriptor.AssertionConsumerServices {
 			if _, err := checkEndpointLocation(endpoint.Binding, endpoint.Location); err != nil {
 				continue
@@ -1468,11 +1485,11 @@ func (req *IdpAuthnRequest) findACSEndpoint(match func(*IndexedEndpoint) bool) (
 			if match(&endpoint) {
 				// Copy, so that the pointers do not alias the metadata.
 				spssoDescriptor, endpoint := spssoDescriptor, endpoint
-				return &spssoDescriptor, &endpoint
+				return descriptorIndex, &spssoDescriptor, &endpoint
 			}
 		}
 	}
-	return nil, nil
+	return -1, nil, nil
 }
 
 // isSendableBinding reports whether the IdP can send a Response to an

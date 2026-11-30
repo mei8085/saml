@@ -12,11 +12,13 @@ import (
 // short names, empty fields left out and common URI prefixes abbreviated
 // (see squeeze), and the handle's random value and the expiry.
 //
-// Every field of the AuthnRequest is kept, since each bears on the
-// Response: those that Response reads to make it, those it copies into
-// the saml.AuthnRequest that IdentityProviderOptions and assertion makers
-// see (ProviderName, Consent, AttributeConsumingServiceIndex, Scoping,
-// Extensions), and Signed, which ErrorResponse reads.
+// Every field of the AuthnRequest that bears on the Response is kept: those
+// that Response reads to make it, those it copies into the saml.AuthnRequest
+// that IdentityProviderOptions and assertion makers see (ProviderName,
+// Consent, AttributeConsumingServiceIndex, Scoping, Extensions), and Signed,
+// which ErrorResponse reads. ACSSelection, which only explains a choice
+// already made and does not bear on the Response, is not kept: it is
+// informational, and would cost room that a large RelayState needs.
 type payload struct {
 	Token   string `json:"k"`
 	Expires int64  `json:"z"`

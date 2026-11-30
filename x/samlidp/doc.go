@@ -75,6 +75,10 @@
 // answered: Response does not stop it from being answered again.
 // github.com/crewjam/saml/x/samlidp/idppending does all that with an
 // encrypted cookie and a handle for the login page.
+//
+// AuthnRequest.ACSSelection explains which assertion consumer service the
+// Response will go to and why: the SP metadata, the SPSSODescriptor and
+// endpoint in it, and the rule that chose it. Log it where you log logins.
 // Second, once the user is authenticated, answer it:
 //
 //	func continueLogin(w http.ResponseWriter, r *http.Request, req *samlidp.AuthnRequest) {

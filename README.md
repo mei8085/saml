@@ -294,6 +294,19 @@ An identity provider built into an application should use `github.com/crewjam/sa
 
 The older package `samlidp` is a stand-alone IdP server with its own users and store, which is useful for testing. It registers service providers from the metadata sent to `PUT /services/:id`, and does not check signatures on it by default. Set `samlidp.Options.SPMetadataCertificates` to the service providers' (or their federation's) metadata signing certificates to accept only metadata signed with one of them; only what the signature covers is stored. A service provider served by this package signs its metadata with `ServiceProvider.SignedMetadata`.
 
+### Choosing the assertion consumer service
+
+The response to an AuthnRequest goes to one of the assertion consumer services in the service provider's metadata. Which one, and why, is decided in one place and recorded on the request: `IdpAuthnRequest.ACSSelection` returns an `ACSSelection` naming the entity ID of the metadata used, the index of the `SPSSODescriptor` in it that lists the endpoint, the endpoint itself (its `Binding`, `Location`, `Index` and `IsDefault`), and the basis of the choice. The basis is the `AssertionConsumerServiceIndex` or `AssertionConsumerServiceURL` the request named, or one of the saml-metadata §2.2.3 default rules used when it named none. The explanation names the same endpoint, the very same pointer, that `ACSEndpoint` holds, so the operator can tell the destination the Response was sent to apart from the other endpoints the metadata lists, which are not thereby authorized. Log it where you log requests to see which endpoint a login used and why:
+
+```go
+sel := req.ACSSelection
+if sel != nil {
+    idp.Logger.Printf("%s", sel) // names the endpoint and the rule
+}
+```
+
+With a custom binding, `x/samlidp` records the choice it makes on the `samlidp.AuthnRequest` it returns, in `AuthnRequest.ACSSelection`.
+
 ### Single logout
 
 `IdentityProvider.ServeSLO` handles SP initiated single logout: serve it at `LogoutURL`, and set `LogoutBindings` to `[]string{saml.HTTPRedirectBinding, saml.HTTPPostBinding}` so that the metadata advertises both bindings it accepts. (`IdentityProvider.Handler` serves it at `LogoutURL` for you; `samlidp` serves it at `/slo`.)

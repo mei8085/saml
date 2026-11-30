@@ -54,6 +54,14 @@ type AuthnRequest struct {
 	ACSURL     string
 	ACSBinding string
 
+	// ACSSelection, if not nil, explains how ACSURL and ACSBinding were
+	// chosen: the SP metadata, the SPSSODescriptor and endpoint in it, and
+	// the rule that selected the endpoint. It names the endpoint the
+	// Response is sent to and no other. It is a copy, safe to keep or
+	// encode, and informational only: Response sends to ACSURL regardless,
+	// after checking that it is still an ACS of the SP.
+	ACSSelection *ACSSelection
+
 	// ProviderName is a human-readable name of the SP that it sent with
 	// the request, if any.
 	ProviderName string
@@ -262,7 +270,6 @@ func (c *Config) ParseAuthnRequest(ctx context.Context, r *http.Request, opts ..
 	}
 
 	ireq := captured.request
-	req := newAuthnRequest(ireq)
 
 	// Package saml matches an ACS named by URL on its location, and prefers
 	// HTTP-POST there; for a request that names none, it chooses the SP's
@@ -272,31 +279,45 @@ func (c *Config) ParseAuthnRequest(ctx context.Context, r *http.Request, opts ..
 	// (saml-profiles §4.1.4.1), if it lists one.
 	if o.custom != nil && ireq.Request.ProtocolBinding == o.custom.URI() && ireq.Request.AssertionConsumerServiceIndex == "" &&
 		ireq.ACSEndpoint.Binding != o.custom.URI() {
+		var index int
+		var d *saml.SPSSODescriptor
 		var ep *saml.IndexedEndpoint
+		var basis saml.ACSSelectionBasis
 		if ireq.Request.AssertionConsumerServiceURL != "" {
-			_, ep = findACS(ireq.ServiceProviderMetadata, ireq.ACSEndpoint.Location, o.custom.URI())
+			index, d, ep = findACS(ireq.ServiceProviderMetadata, ireq.ACSEndpoint.Location, o.custom.URI())
+			basis = saml.ACSSelectedByURL
 		} else {
-			_, ep = defaultACSWithBinding(ireq.ServiceProviderMetadata, func(b string) bool { return b == o.custom.URI() })
+			index, d, ep, basis = defaultACSWithBinding(ireq.ServiceProviderMetadata, func(b string) bool { return b == o.custom.URI() })
 		}
 		if ep != nil {
-			req.ACSURL, req.ACSBinding = ep.Location, ep.Binding
+			// Record the choice on ireq too, so that the endpoint the
+			// Response is sent to and its explanation agree: package saml
+			// chose the HTTP-POST endpoint, and this picks the one with the
+			// custom binding at the same location (or the default one with
+			// that binding) instead.
+			ireq.SetACSSelection(index, d, ep, basis)
 		}
 	}
 
 	// With a custom ResponseWriter, ServeSSO lets through an ACS of any
-	// binding; this package only posts, or uses the custom binding.
-	if !o.sendable(req.ACSBinding) {
-		def, err := c.defaultACS(ctx, idp, req.ServiceProvider)
+	// binding; this package only posts, or uses the custom binding. The
+	// error Response that this returns goes to the SP's default ACS that a
+	// Response can be posted to, not to the endpoint the request named, so
+	// its explanation names that default endpoint.
+	if !(&o).sendable(ireq.ACSEndpoint.Binding) {
+		def, err := c.defaultACS(ctx, idp, ireq.ServiceProviderMetadata.EntityID)
 		if err != nil {
 			return nil, fmt.Errorf("samlidp: cannot send a response to an assertion consumer service with binding %q: %w", ireq.ACSEndpoint.Binding, err)
 		}
-		req.ACSURL, req.ACSBinding = def.Location, def.Binding
+		ireq.SetACSSelection(-1, nil, def, "")
+		req := newAuthnRequest(ireq)
 		return req, &saml.StatusError{
 			TopLevel:    saml.StatusRequester,
 			SecondLevel: saml.StatusUnsupportedBinding,
 			Message:     "the requested assertion consumer service binding is not supported",
 		}
 	}
+	req := newAuthnRequest(ireq)
 	var statusErr error
 	if s := requestSubjectError(ireq.Request.Subject); s != nil {
 		statusErr = s
@@ -368,8 +389,12 @@ func (c *Config) IDPInitiated(ctx context.Context, serviceProvider, relayState s
 	if err != nil {
 		return nil, err
 	}
-	ireq.SPSSODescriptor, ireq.ACSEndpoint = defaultACSWithBinding(ireq.ServiceProviderMetadata, o.sendable)
-	if ireq.ACSEndpoint == nil {
+	// Choose among the bindings package saml posts with and, if set, the
+	// custom binding, and record the choice so that the AuthnRequest's
+	// explanation names the endpoint the Response is sent to.
+	if index, d, ep, basis := defaultACSWithBinding(ireq.ServiceProviderMetadata, o.sendable); ep != nil {
+		ireq.SetACSSelection(index, d, ep, basis)
+	} else {
 		return nil, fmt.Errorf("samlidp: service provider %q has no assertion consumer service to send a response to: %w",
 			serviceProvider, saml.ErrUnknownAssertionConsumerService)
 	}
@@ -411,6 +436,7 @@ func newAuthnRequest(ireq *saml.IdpAuthnRequest) *AuthnRequest {
 	if ireq.ServiceProviderMetadata != nil {
 		req.ServiceProvider = ireq.ServiceProviderMetadata.EntityID
 	}
+	req.ACSSelection = newACSSelection(ireq)
 	if p := q.NameIDPolicy; p != nil {
 		if p.Format != nil {
 			req.NameIDFormat = saml.NameIDFormat(*p.Format)
@@ -446,6 +472,76 @@ func newAuthnRequest(ireq *saml.IdpAuthnRequest) *AuthnRequest {
 
 // protocolNamespace is the namespace of the SAML protocol elements.
 const protocolNamespace = "urn:oasis:names:tc:SAML:2.0:protocol"
+
+// ACSSelection explains how the assertion consumer service that an
+// AuthnRequest's Response is sent to was chosen: which service provider
+// metadata, which SPSSODescriptor in it, which endpoint, and by which
+// rule. It is a copy of the saml package's explanation, safe to keep or
+// encode, and informational only.
+//
+// It names the endpoint the Response is sent to and no other: the other
+// endpoints of the metadata are not thereby authorized. A request whose
+// SP metadata was not available when it was parsed has none.
+type ACSSelection struct {
+	// EntityID is the entity ID of the service provider metadata used.
+	EntityID string `json:"entity_id,omitempty"`
+
+	// SPSSODescriptorIndex is the index of the SPSSODescriptor in that
+	// metadata that lists the endpoint; service provider metadata may hold
+	// several (saml-metadata-2.0-os §2.4.4).
+	SPSSODescriptorIndex int `json:"sp_sso_descriptor_index"`
+
+	// EndpointIndex and EndpointIsDefault are the Index and IsDefault of
+	// the chosen AssertionConsumerService, as the metadata carried them.
+	EndpointIndex     int   `json:"endpoint_index"`
+	EndpointIsDefault *bool `json:"endpoint_is_default,omitempty"`
+
+	// Location and Binding are the chosen endpoint's, the ones the
+	// Response is sent with.
+	Location string `json:"location"`
+	Binding  string `json:"binding"`
+
+	// Basis is the rule that chose the endpoint: the request's
+	// AssertionConsumerServiceIndex or AssertionConsumerServiceURL, or one
+	// of the saml-metadata §2.2.3 default rules.
+	Basis string `json:"basis"`
+
+	// RequestIndex, RequestURL and RequestProtocolBinding are what the
+	// AuthnRequest named, if anything.
+	RequestIndex           string `json:"request_index,omitempty"`
+	RequestURL             string `json:"request_url,omitempty"`
+	RequestProtocolBinding string `json:"request_protocol_binding,omitempty"`
+
+	// StrictACSBinding reports whether the request's ProtocolBinding had
+	// to match the endpoint's Binding (saml.IdentityProvider.StrictACSBinding).
+	StrictACSBinding bool `json:"strict_acs_binding,omitempty"`
+}
+
+// newACSSelection returns the ACSSelection that ireq records, as this
+// package's copy, or nil if ireq has not chosen an endpoint.
+func newACSSelection(ireq *saml.IdpAuthnRequest) *ACSSelection {
+	s := ireq.ACSSelection
+	if s == nil || s.Endpoint == nil {
+		return nil
+	}
+	selection := &ACSSelection{
+		EntityID:               s.EntityID,
+		SPSSODescriptorIndex:   s.SPSSODescriptorIndex,
+		EndpointIndex:          s.Endpoint.Index,
+		Location:               s.Endpoint.Location,
+		Binding:                s.Endpoint.Binding,
+		Basis:                  string(s.Basis),
+		RequestIndex:           s.RequestIndex,
+		RequestURL:             s.RequestURL,
+		RequestProtocolBinding: s.RequestProtocolBinding,
+		StrictACSBinding:       s.StrictACSBinding,
+	}
+	if s.Endpoint.IsDefault != nil {
+		isDefault := *s.Endpoint.IsDefault
+		selection.EndpointIsDefault = &isDefault
+	}
+	return selection
+}
 
 // standaloneXML returns el as an XML document of its own, which declares
 // the namespaces el and its descendants use but its ancestors declare.

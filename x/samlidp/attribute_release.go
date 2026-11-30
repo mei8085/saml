@@ -49,7 +49,7 @@ func (c *Config) RequestedAttributes(ctx context.Context, req *AuthnRequest) ([]
 	if err != nil {
 		return nil, err
 	}
-	d, _ := findACS(md, req.ACSURL, req.ACSBinding)
+	_, d, _ := findACS(md, req.ACSURL, req.ACSBinding)
 	if d == nil {
 		return nil, fmt.Errorf("samlidp: service provider %q has no assertion consumer service %s with binding %s: %w",
 			req.ServiceProvider, req.ACSURL, req.ACSBinding, saml.ErrUnknownAssertionConsumerService)

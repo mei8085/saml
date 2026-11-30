@@ -298,10 +298,10 @@ func (c *Config) ErrorResponse(ctx context.Context, req *AuthnRequest, status *s
 	if !sendable(ireq.ACSEndpoint.Binding) {
 		// Choose before the Response is made, so that a request that
 		// cannot be answered costs no signature.
-		d, ep := defaultACSWithBinding(ireq.ServiceProviderMetadata, sendable)
+		index, d, ep, basis := defaultACSWithBinding(ireq.ServiceProviderMetadata, sendable)
 		switch {
 		case ep != nil:
-			ireq.SPSSODescriptor, ireq.ACSEndpoint = d, ep
+			ireq.SetACSSelection(index, d, ep, basis)
 		case !req.Signed:
 			return nil, fmt.Errorf("samlidp: service provider %q has no assertion consumer service to post an error response to, and the request was not signed, so it is not sent with binding %s: %w",
 				req.ServiceProvider, ireq.ACSEndpoint.Binding, saml.ErrUnknownAssertionConsumerService)
@@ -373,45 +373,52 @@ func (c *Config) answer(ctx context.Context, req *AuthnRequest, o responseOption
 		ServiceProviderMetadata: md,
 		Now:                     clockNow(idp.Clock),
 	}
-	ireq.SPSSODescriptor, ireq.ACSEndpoint = findACS(md, req.ACSURL, req.ACSBinding)
-	if ireq.ACSEndpoint == nil {
+	index, d, ep := findACS(md, req.ACSURL, req.ACSBinding)
+	if ep == nil {
 		return nil, fmt.Errorf("samlidp: service provider %q has no assertion consumer service %s with binding %s: %w",
 			req.ServiceProvider, req.ACSURL, req.ACSBinding, saml.ErrUnknownAssertionConsumerService)
 	}
+	// The endpoint is the one the AuthnRequest named, by its URL and
+	// binding, which is where the Response goes.
+	ireq.SetACSSelection(index, d, ep, saml.ACSSelectedByURL)
 	return ireq, nil
 }
 
-// findACS returns copies of the assertion consumer service of md at
-// location with binding, and of its SPSSODescriptor, or nils.
-func findACS(md *saml.EntityDescriptor, location, binding string) (*saml.SPSSODescriptor, *saml.IndexedEndpoint) {
+// findACS returns the index of the SPSSODescriptor of md that lists the
+// assertion consumer service at location with binding, with copies of that
+// descriptor and of the endpoint, or -1 and nils.
+func findACS(md *saml.EntityDescriptor, location, binding string) (int, *saml.SPSSODescriptor, *saml.IndexedEndpoint) {
 	return firstACS(md, func(ep *saml.IndexedEndpoint) bool { return ep.Location == location && ep.Binding == binding })
 }
 
-// defaultACSWithBinding returns copies of the default assertion consumer
-// service of md among those whose binding has, and of its SPSSODescriptor,
-// or nils. The default is the first one marked isDefault="true", else the
-// first one not marked isDefault="false", else the first one
-// (saml-metadata §2.2.3), as package saml chooses among the bindings it
-// posts with.
-func defaultACSWithBinding(md *saml.EntityDescriptor, has func(binding string) bool) (*saml.SPSSODescriptor, *saml.IndexedEndpoint) {
-	if d, ep := firstACS(md, func(ep *saml.IndexedEndpoint) bool {
+// defaultACSWithBinding returns the index of the SPSSODescriptor of md that
+// lists the default assertion consumer service among those whose binding
+// has, with copies of that descriptor and of the endpoint, and the
+// saml.ACSSelectionBasis of the rule that chose it (saml-metadata §2.2.3),
+// or -1, nils and "" if there is none. The default is the first one marked
+// isDefault="true", else the first one not marked isDefault="false", else
+// the first one, as package saml chooses among the bindings it posts with.
+func defaultACSWithBinding(md *saml.EntityDescriptor, has func(binding string) bool) (int, *saml.SPSSODescriptor, *saml.IndexedEndpoint, saml.ACSSelectionBasis) {
+	if i, d, ep := firstACS(md, func(ep *saml.IndexedEndpoint) bool {
 		return has(ep.Binding) && ep.IsDefault != nil && *ep.IsDefault
 	}); ep != nil {
-		return d, ep
+		return i, d, ep, saml.ACSSelectedByDefaultIsDefaultTrue
 	}
-	if d, ep := firstACS(md, func(ep *saml.IndexedEndpoint) bool {
+	if i, d, ep := firstACS(md, func(ep *saml.IndexedEndpoint) bool {
 		return has(ep.Binding) && (ep.IsDefault == nil || *ep.IsDefault)
 	}); ep != nil {
-		return d, ep
+		return i, d, ep, saml.ACSSelectedByDefaultNotFalse
 	}
-	return firstACS(md, func(ep *saml.IndexedEndpoint) bool { return has(ep.Binding) })
+	i, d, ep := firstACS(md, func(ep *saml.IndexedEndpoint) bool { return has(ep.Binding) })
+	return i, d, ep, saml.ACSSelectedByDefaultFirst
 }
 
-// firstACS returns copies of the first assertion consumer service of md
-// for which match returns true, and of its SPSSODescriptor, or nils. A
-// service whose location is not an http or https URL is skipped.
-func firstACS(md *saml.EntityDescriptor, match func(*saml.IndexedEndpoint) bool) (*saml.SPSSODescriptor, *saml.IndexedEndpoint) {
-	for _, d := range md.SPSSODescriptors {
+// firstACS returns the index of the first SPSSODescriptor of md that lists
+// an assertion consumer service for which match returns true, with copies
+// of that descriptor and of the endpoint, or -1 and nils. A service whose
+// location is not an http or https URL is skipped.
+func firstACS(md *saml.EntityDescriptor, match func(*saml.IndexedEndpoint) bool) (int, *saml.SPSSODescriptor, *saml.IndexedEndpoint) {
+	for i, d := range md.SPSSODescriptors {
 		for _, ep := range d.AssertionConsumerServices {
 			if !match(&ep) {
 				continue
@@ -421,10 +428,10 @@ func firstACS(md *saml.EntityDescriptor, match func(*saml.IndexedEndpoint) bool)
 				continue
 			}
 			d, ep := d, ep
-			return &d, &ep
+			return i, &d, &ep
 		}
 	}
-	return nil, nil
+	return -1, nil, nil
 }
 
 // samlAttributes returns attrs as saml.Attributes, with xs:string values.
